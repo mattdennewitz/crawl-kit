@@ -1,0 +1,36 @@
+{
+  "name": "@320gram/crawl-kit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "main": "./src/core/index.ts",
+  "types": "./src/core/index.ts",
+  "exports": {
+    ".": "./src/core/index.ts",
+    "./core": "./src/core/index.ts",
+    "./cf": "./src/cf/index.ts"
+  },
+  "imports": {
+    "#linkedom": {
+      "require": "linkedom",
+      "workerd": "linkedom/worker",
+      "worker": "linkedom/worker",
+      "browser": "linkedom/worker",
+      "import": "linkedom/worker",
+      "default": "linkedom"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@marbec/web-auto-extractor": "^2.2.1",
+    "@mozilla/readability": "^0.6.0",
+    "entities": "^7.0.1",
+    "fast-xml-parser": "^5.0.9",
+    "linkedom": "^0.18.9"
+  }
+}
