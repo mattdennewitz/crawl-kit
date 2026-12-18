@@ -1,15 +1,34 @@
 {
-  "name": "@320gram/crawl-kit",
+  "name": "@mattdennewitz/crawl-kit",
   "version": "0.1.0",
-  "private": true,
+  "description": "Worker-safe web crawling, probing, structured data extraction, and Cloudflare Workers ops toolkit",
+  "license": "MIT",
   "type": "module",
   "sideEffects": false,
-  "main": "./src/core/index.ts",
-  "types": "./src/core/index.ts",
+  "packageManager": "pnpm@10.12.1",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mattdennewitz/crawl-kit.git"
+  },
+  "files": ["dist", "README.md", "LICENSE"],
+  "main": "./dist/core/index.js",
+  "types": "./dist/core/index.d.ts",
   "exports": {
-    ".": "./src/core/index.ts",
-    "./core": "./src/core/index.ts",
-    "./cf": "./src/cf/index.ts"
+    ".": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
+    },
+    "./cf": {
+      "types": "./dist/cf/index.d.ts",
+      "default": "./dist/cf/index.js"
+    }
   },
   "imports": {
     "#linkedom": {
@@ -22,9 +41,12 @@
     }
   },
   "scripts": {
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc --noEmit"
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
   },
   "dependencies": {
     "@marbec/web-auto-extractor": "^2.2.1",
@@ -32,5 +54,12 @@
     "entities": "^7.0.1",
     "fast-xml-parser": "^5.0.9",
     "linkedom": "^0.18.9"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
   }
 }

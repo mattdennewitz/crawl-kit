@@ -1,4 +1,3 @@
-/// <reference path="./web-auto-extractor.d.ts" />
 import WebAutoExtractor from "@marbec/web-auto-extractor";
 import { type DomDocument, parseHtmlDocument } from "./dom.js";
 import {
