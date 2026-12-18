@@ -44,10 +44,6 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           VERSION="$(node -p "require('./package.json').version")"
           ASSET="crawl-kit-${VERSION}.tgz"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ASSET" --clobber
-          else
-            gh release create "$TAG" "$ASSET" \
-              --title "$TAG" \
-              --generate-notes
-          fi
+          gh release create "$TAG" "$ASSET" \
+            --title "$TAG" \
+            --generate-notes
