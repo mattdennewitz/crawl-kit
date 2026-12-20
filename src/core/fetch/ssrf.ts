@@ -242,7 +242,7 @@ export async function fetchTextCapped(
   const maxBytes = options.maxBytes ?? MAX_DEFAULT_BYTES;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxRedirects = options.maxRedirects ?? 5;
-  const userAgent = options.userAgent ?? "crawl-kit/0.1";
+  const userAgent = options.userAgent ?? "crawl-kit/0.2";
 
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
     throw new Error(`Invalid timeoutMs: ${timeoutMs}`);

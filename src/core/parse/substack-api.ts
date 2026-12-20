@@ -63,7 +63,7 @@ export function extractSubstackPostSlug(urlStr: string): string | null {
 export function buildSubstackHeaders(
   targetUrl: string,
   substackSid?: string,
-  userAgent = "crawl-kit/0.1"
+  userAgent = "crawl-kit/0.2"
 ): Record<string, string> {
   const headers: Record<string, string> = {
     "User-Agent": userAgent,
