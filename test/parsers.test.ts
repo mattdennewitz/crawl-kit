@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import * as parseExports from "../src/core/parse/index.js";
 import {
   discoverFeedsFromHtml,
   extractCleanDomText,
@@ -92,6 +93,196 @@ describe("JSON-LD, Microdata, and Meta parsers", () => {
       expect(nestedOffer.properties.price).toEqual(["15.50"]);
       expect(nestedOffer.properties.availability).toEqual(["https://schema.org/InStock"]);
     }
+  });
+
+  it("repairs unescaped control characters inside JSON-LD strings across HTML, DomDocument, and structured data paths", () => {
+    const rawDescription = "Line 1\nLine 2\r\nTabbed\tvalue\fForm\u000bVertical\u0000Null\bBack";
+    const jsonWithControlChars = `{\n  "@context": "https://schema.org",\n  "@type": "Product",\n  "name": "Tape Deck",\n  "description": "${rawDescription}"\n}`;
+    const html = `<html><head><script type="application/ld+json">${jsonWithControlChars}</script></head></html>`;
+
+    const fromHtml = extractJsonLdNodes(html);
+    expect(fromHtml).toHaveLength(1);
+    expect(fromHtml[0]?.name).toBe("Tape Deck");
+    expect(fromHtml[0]?.description).toBe(rawDescription);
+
+    const fromDoc = extractJsonLdNodes(parseHtmlDocument(html));
+    expect(fromDoc).toHaveLength(1);
+    expect(fromDoc[0]?.description).toBe(rawDescription);
+
+    const structured = extractStructuredData(html);
+    expect(structured.jsonldByType.Product).toHaveLength(1);
+    expect(structured.jsonldByType.Product?.[0]?.description).toBe(rawDescription);
+    expect(structured.errors).toEqual([]);
+
+    const matched = findStructuredItemsByTypes(structured, ["Product"]);
+    expect(matched).toHaveLength(1);
+    expect(matched[0]?.source).toBe("jsonld");
+    expect(matched[0]?.item.description).toBe(rawDescription);
+  });
+
+  it("handles backslash, quote, already-escaped newline, and CDATA/comment wrappers when repairing JSON-LD strings", () => {
+    const html = `<html><head>
+      <script type="application/ld+json">/* <![CDATA[ */ {
+        "@context": "https://schema.org",
+        "@type": "Product",
+        "quoted": "Say \\"hi\\"\nnow",
+        "trailingBackslash": "path\\\\"\n,
+        "danglingBackslash": "foo\\\nbar",
+        "mixedEscapes": "already\\nescaped\nand raw"
+      } /* ]]> */</script>
+    </head></html>`;
+
+    const nodes = extractJsonLdNodes(html);
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]?.quoted).toBe('Say "hi"\nnow');
+    expect(nodes[0]?.trailingBackslash).toBe("path\\");
+    expect(nodes[0]?.danglingBackslash).toBe("foo\\\nbar");
+    expect(nodes[0]?.mixedEscapes).toBe("already\nescaped\nand raw");
+  });
+
+  it("merges valid and repaired JSON-LD scripts without duplication and skips genuinely malformed JSON", () => {
+    const html = `<html><head>
+      <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Valid LP"}</script>
+      <script type="application/ld+json">{"@context":"https://schema.org","@type":"MusicAlbum","name":"Raw\nNewline LP"}</script>
+      <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Unclosed\nObject"</script>
+    </head></html>`;
+
+    const structured = extractStructuredData(html);
+    expect(structured.jsonldByType.Product).toHaveLength(1);
+    expect(structured.jsonldByType.Product?.[0]?.name).toBe("Valid LP");
+    expect(structured.jsonldByType.MusicAlbum).toHaveLength(1);
+    expect(structured.jsonldByType.MusicAlbum?.[0]?.name).toBe("Raw\nNewline LP");
+    expect(structured.jsonld.filter((n) => n.name === "Valid LP")).toHaveLength(1);
+    expect(structured.jsonld.filter((n) => n.name === "Raw\nNewline LP")).toHaveLength(1);
+  });
+
+  it("round-trips all 32 ASCII control characters, bare CR, repeated CRLF, and control chars in object keys", () => {
+    const allControlChars = Array.from({ length: 0x20 }, (_, code) =>
+      String.fromCharCode(code)
+    ).join("");
+    const html = `<html><head><script type="application/ld+json">{
+      "@context": "https://schema.org",
+      "@type": "Product",
+      "all": "prefix${allControlChars}suffix",
+      "bareCr": "a\rb\r\n\r\nc",
+      "multi\nkey": "val\t1"
+    }</script></head></html>`;
+
+    const nodes = extractJsonLdNodes(html);
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]?.all).toBe(`prefix${allControlChars}suffix`);
+    expect(nodes[0]?.bareCr).toBe("a\rb\r\n\r\nc");
+    expect(nodes[0]?.["multi\nkey"]).toBe("val\t1");
+
+    const structured = extractStructuredData(html);
+    expect(structured.jsonldByType.Product?.[0]?.all).toBe(`prefix${allControlChars}suffix`);
+    expect(structured.errors).toEqual([]);
+  });
+
+  it("preserves backslash, quote parity, and Unicode edge cases around raw control characters", () => {
+    const html = `<html><head><script type="application/ld+json">{
+      "@context": "https://schema.org",
+      "@type": "Product",
+      "doubleBackslashBeforeLf": "path\\\\\nnext",
+      "danglingBeforeCrlf": "foo\\\r\nbar",
+      "danglingBeforeTab": "a\\\tb",
+      "danglingBeforeNul": "a\\\u0000b",
+      "danglingBeforeClosingQuote": "end\\\n",
+      "unicodeAndDel": "DEL:\u007f LS:\u2028 PS:\u2029 quote:\\u0022hi\\u0022\nemoji:🎵"
+    }</script></head></html>`;
+
+    const nodes = extractJsonLdNodes(html);
+    expect(nodes).toHaveLength(1);
+    expect(nodes[0]?.doubleBackslashBeforeLf).toBe("path\\\nnext");
+    expect(nodes[0]?.danglingBeforeCrlf).toBe("foo\\\r\nbar");
+    expect(nodes[0]?.danglingBeforeTab).toBe("a\\\tb");
+    expect(nodes[0]?.danglingBeforeNul).toBe("a\\\u0000b");
+    expect(nodes[0]?.danglingBeforeClosingQuote).toBe("end\\\n");
+    expect(nodes[0]?.unicodeAndDel).toBe('DEL:\u007f LS:\u2028 PS:\u2029 quote:"hi"\nemoji:🎵');
+  });
+
+  it("enforces quote-structure invariance and safely ignores non-object or invalid repaired JSON", () => {
+    const unescapedQuoteHtml =
+      '<html><head><script type="application/ld+json">{"@type":"Product","name":"12" Vinyl","description":"a\nb"}</script></head></html>';
+    expect(extractJsonLdNodes(unescapedQuoteHtml)).toEqual([]);
+
+    const trailingCommaHtml =
+      '<html><head><script type="application/ld+json">{"@type":"Product","name":"Trailing",}</script></head></html>';
+    expect(extractJsonLdNodes(trailingCommaHtml)).toEqual([]);
+
+    const primitiveHtml =
+      '<html><head><script type="application/ld+json">"hello\nworld"</script></head></html>';
+    expect(extractJsonLdNodes(primitiveHtml)).toEqual([]);
+
+    const nullHtml = '<html><head><script type="application/ld+json">null</script></head></html>';
+    expect(extractJsonLdNodes(nullHtml)).toEqual([]);
+    const nullStructured = extractStructuredData(nullHtml);
+    expect(nullStructured.jsonld).toEqual([]);
+    expect(
+      nullStructured.errors.some(
+        (e) =>
+          typeof e === "object" &&
+          e !== null &&
+          (e as { message?: unknown }).message === "Could not parse JSON-LD"
+      )
+    ).toBe(true);
+  });
+
+  it("prunes only recovered JSON-LD parse errors while preserving unrecovered and non-parse errors", () => {
+    const html = `<html><head>
+      <script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Raw\nRecovered"}</script>
+      <script type="application/ld+json">/* <![CDATA[ */ {"@context":"https://schema.org","@type":"Product","name":"CDATA\nRecovered"} /* ]]> */</script>
+      <script type="application/ld+json">{"@type":"Product","name":"Broken\nBrace"</script>
+      <script type="application/ld+json">{"@context":"https://schema.org","name":"NoType"}</script>
+    </head></html>`;
+
+    const structured = extractStructuredData(html);
+    expect(structured.jsonldByType.Product?.map((n) => n.name)).toEqual([
+      "Raw\nRecovered",
+      "CDATA\nRecovered",
+    ]);
+
+    const messages = structured.errors.map((e) => (e as { message?: string }).message).sort();
+    expect(messages).toEqual(["Could not parse JSON-LD", "JSON-LD object missing @type attribute"]);
+    const parseError = structured.errors.find(
+      (e) => (e as { message?: string }).message === "Could not parse JSON-LD"
+    ) as { source?: string } | undefined;
+    expect(parseError?.source).toContain("Broken\nBrace");
+  });
+
+  it("recovers nested @graph, hasVariant, and mainEntity nodes containing multi-paragraph CRLF descriptions", () => {
+    const html = `<html><head><script type="application/ld+json">{
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "WebPage",
+          "mainEntity": {
+            "@type": "ProductGroup",
+            "name": "Box Set",
+            "description": "Line one\r\n\r\nLine two",
+            "hasVariant": [
+              {
+                "@type": "Product",
+                "name": "Deluxe Edition",
+                "description": "Includes booklet\r\n\r\nNumbered copy"
+              }
+            ]
+          }
+        }
+      ]
+    }</script></head></html>`;
+
+    const structured = extractStructuredData(html);
+    expect(structured.errors).toEqual([]);
+    expect(structured.jsonldByType.WebPage).toHaveLength(1);
+    expect(structured.jsonldByType.ProductGroup?.[0]?.description).toBe("Line one\r\n\r\nLine two");
+    expect(structured.jsonldByType.Product?.[0]?.description).toBe(
+      "Includes booklet\r\n\r\nNumbered copy"
+    );
+  });
+
+  it("keeps parseJsonLdScriptBody internal to the parse module", () => {
+    expect("parseJsonLdScriptBody" in parseExports).toBe(false);
   });
 });
 

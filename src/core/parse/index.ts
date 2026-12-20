@@ -6,7 +6,14 @@ export * from "./url.js";
 export * from "./hreflang.js";
 export * from "./feed-parser.js";
 export * from "./html-extract.js";
-export * from "./jsonld.js";
+export {
+  type FlattenJsonLdOptions,
+  type JsonLdNode,
+  extractJsonLdNodes,
+  findJsonLdByTypes,
+  flattenJsonLdNodes,
+  getJsonLdTypes,
+} from "./jsonld.js";
 export * from "./microdata.js";
 export * from "./sitemap-parser.js";
 export * from "./shopify-parser.js";

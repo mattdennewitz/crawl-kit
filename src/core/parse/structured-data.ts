@@ -6,6 +6,7 @@ import {
   extractJsonLdNodes,
   flattenJsonLdNodes,
   getJsonLdTypes,
+  parseJsonLdScriptBody,
 } from "./jsonld.js";
 import { type MicrodataItem, extractMetaTags, extractMicrodataItems } from "./microdata.js";
 
@@ -175,6 +176,15 @@ function hasMalformedMicrodata(doc: DomDocument): boolean {
   return Array.from(doc.querySelectorAll("[itemref]")).length > 0;
 }
 
+function isRecoveredJsonLdParseError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { format?: unknown; message?: unknown; source?: unknown };
+  if (rec.format !== "jsonld" || rec.message !== "Could not parse JSON-LD") return false;
+  if (typeof rec.source !== "string") return false;
+  const recovered = parseJsonLdScriptBody(rec.source);
+  return flattenJsonLdNodes(recovered).length > 0;
+}
+
 /**
  * Extracts JSON-LD, Microdata, RDFa, and metatags from HTML using `@marbec/web-auto-extractor`,
  * deduplicating multi-type JSON-LD references, flattening nested Schema.org containers, and
@@ -188,7 +198,7 @@ export function extractStructuredData(
   let rawMicrodata: Record<string, Record<string, unknown>[]> = {};
   let rawRdfa: Record<string, Record<string, unknown>[]> = {};
   let rawJsonld: Record<string, Record<string, unknown>[]> = {};
-  const errors: unknown[] = [];
+  let errors: unknown[] = [];
 
   let cachedDoc: DomDocument | null = options.doc ?? null;
   const getDoc = (): DomDocument => {
@@ -277,7 +287,8 @@ export function extractStructuredData(
   }
 
   // Merge any JSON-LD nodes missed by WebAutoExtractor (e.g. `type="application/ld+json; charset=utf-8"`,
-  // CDATA/comment wrappers, or root objects without @type containing nested typed entities).
+  // CDATA/comment wrappers, unescaped control characters inside JSON-LD strings, or root objects
+  // without @type containing nested typed entities).
   if (/ld\+json/i.test(html)) {
     const fallbackNodes = extractJsonLdNodes(cachedDoc ?? html, {
       nestedKeys: STRUCTURED_NESTED_KEYS,
@@ -287,6 +298,9 @@ export function extractStructuredData(
       if (sig && seenSignatures.has(sig)) continue;
       if (sig) seenSignatures.add(sig);
       jsonld.push(node);
+    }
+    if (fallbackNodes.length > 0 && errors.length > 0) {
+      errors = errors.filter((err) => !isRecoveredJsonLdParseError(err));
     }
   }
 

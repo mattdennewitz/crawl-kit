@@ -150,6 +150,27 @@ describe("Composable site and page probes", () => {
     expect(browserSpy).not.toHaveBeenCalled();
   });
 
+  it("probePageData short-circuits on static JSON-LD with raw control-char newlines without escalating to browserFetcher", async () => {
+    const { fetcher: staticFetcher } = makeMockFetcher({
+      "https://wax.example.com/products/raw-newline-lp": {
+        body: `<html><head><script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Raw Newline LP","description":"Side A\nSide B\r\nBonus dub"}</script></head><body><h1>Raw Newline LP</h1></body></html>`,
+      },
+    });
+    const browserSpy = vi.fn();
+    const browserFetcher: Fetcher = { fetch: browserSpy };
+
+    const result = await probePageData("https://wax.example.com/products/raw-newline-lp", {
+      staticFetcher,
+      browserFetcher,
+      targetJsonLdTypes: ["Product"],
+    });
+
+    expect(result.strategy).toBe("static_jsonld");
+    expect(result.requiresBrowser).toBe(false);
+    expect(result.jsonLdCount).toBe(1);
+    expect(browserSpy).not.toHaveBeenCalled();
+  });
+
   it("probePageData escalates SPA shells to browserFetcher and detects XHR JSON APIs", async () => {
     const { fetcher: staticFetcher } = makeMockFetcher({
       "https://spa-store.example.com/item/99": {

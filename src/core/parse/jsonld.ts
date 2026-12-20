@@ -154,8 +154,100 @@ function extractJsonLdScriptBodiesFromHtml(html: string): string[] {
   return bodies;
 }
 
+function escapeControlCharsInJsonStrings(raw: string): string {
+  let inString = false;
+  let escaped = false;
+  let lastFlush = 0;
+  const parts: string[] = [];
+
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (!inString) {
+      if (code === 34) {
+        inString = true;
+      }
+      continue;
+    }
+
+    if (code < 0x20) {
+      let replacement: string;
+      switch (code) {
+        case 0x08:
+          replacement = "\\b";
+          break;
+        case 0x09:
+          replacement = "\\t";
+          break;
+        case 0x0a:
+          replacement = "\\n";
+          break;
+        case 0x0c:
+          replacement = "\\f";
+          break;
+        case 0x0d:
+          replacement = "\\r";
+          break;
+        default:
+          replacement = `\\u${code.toString(16).padStart(4, "0")}`;
+          break;
+      }
+      if (i > lastFlush) {
+        parts.push(raw.slice(lastFlush, i));
+      }
+      if (escaped) {
+        parts.push(`\\${replacement}`);
+        escaped = false;
+      } else {
+        parts.push(replacement);
+      }
+      lastFlush = i + 1;
+      continue;
+    }
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (code === 92) {
+      escaped = true;
+      continue;
+    }
+
+    if (code === 34) {
+      inString = false;
+    }
+  }
+
+  if (parts.length === 0) return raw;
+  parts.push(raw.slice(lastFlush));
+  return parts.join("");
+}
+
+/**
+ * Internal helper shared with `structured-data.ts`: strips CDATA/comment wrappers and parses
+ * a JSON-LD script body, repairing unescaped control characters inside strings on failure.
+ * Returns `undefined` when empty or unparseable (`JSON.parse` never returns `undefined`).
+ */
+export function parseJsonLdScriptBody(body: string): unknown {
+  const raw = cleanJsonLdScriptBody(body);
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const repaired = escapeControlCharsInJsonStrings(raw);
+    if (repaired === raw) return undefined;
+    try {
+      return JSON.parse(repaired);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 /**
  * Extracts and flattens all valid `<script type="application/ld+json">` nodes from HTML or a DomDocument.
+ * Repairs unescaped control characters (such as raw newlines) inside JSON string literals when strict `JSON.parse` fails.
  */
 export function extractJsonLdNodes(
   htmlOrDoc: string | DomDocument,
@@ -176,14 +268,8 @@ export function extractJsonLdNodes(
   }
 
   for (const body of rawBodies) {
-    const raw = cleanJsonLdScriptBody(body);
-    if (!raw) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
-    }
+    const parsed = parseJsonLdScriptBody(body);
+    if (parsed === undefined) continue;
     nodes.push(...flattenJsonLdNodes(parsed, options));
   }
 
