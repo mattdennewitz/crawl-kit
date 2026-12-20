@@ -1,3 +1,4 @@
+import type { DailyBudgetStore } from "../core/fetch/budget.js";
 import type { D1LikeDatabase } from "./types.js";
 
 export async function consumeDailyBudget(
@@ -159,5 +160,19 @@ export async function getDailyBudgetUsage(
   return {
     usedCount: Number(row.used_count),
     limitCount: Number(row.limit_count),
+  };
+}
+
+/**
+ * Adapts a D1 database into a `DailyBudgetStore` compatible with `wrapWithDailyBudget`.
+ */
+export function createD1DailyBudgetStore(d1: D1LikeDatabase): DailyBudgetStore {
+  return {
+    consume(service, limit, count, budgetDate) {
+      return consumeDailyBudgetBatch(d1, service, count, limit, budgetDate);
+    },
+    refund(service, count, budgetDate) {
+      return refundDailyBudgetBatch(d1, service, count, budgetDate);
+    },
   };
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { FetchRequest, FetchResponse, Fetcher } from "../src/core/fetch/index.js";
 import {
+  COMMON_SITEMAP_PATHS,
   detectPlatformFromHtml,
   isLikelySpaShell,
   probeFeeds,
@@ -538,5 +539,64 @@ describe("Composable site and page probes", () => {
       fetcher: wooNullFetcher,
     });
     expect(wooRes.sampleProductUrls).toEqual(["https://shop.example.org/product/synth-1/"]);
+    expect(wooRes.sampleWooCommerceProducts).toHaveLength(1);
+    expect(wooRes.sampleWooCommerceProducts?.[0]?.slug).toBe("synth-1");
+  });
+
+  it("fingerprints Shopware, Magento, BigCommerce, and Wix and probes expanded COMMON_SITEMAP_PATHS by default", async () => {
+    expect(
+      detectPlatformFromHtml(
+        '<html><head><link rel="stylesheet" href="/bundles/storefront/assets/css/app.css" /></head><body><div class="sw-cms-section"></div></body></html>'
+      )
+    ).toBe("shopware");
+    expect(
+      detectPlatformFromHtml(
+        '<html><head><meta name="generator" content="Shopware 6" /></head></html>'
+      )
+    ).toBe("shopware");
+
+    expect(
+      detectPlatformFromHtml(
+        '<html><body><script type="text/x-magento-init">{"*":{"Magento_Catalog/js/catalog-add-to-cart":{}}}</script></body></html>'
+      )
+    ).toBe("magento");
+    expect(
+      detectPlatformFromHtml(
+        '<html><head><script src="/static/frontend/Vendor/theme/en_US/requirejs/require.js"></script></head></html>'
+      )
+    ).toBe("magento");
+
+    expect(detectPlatformFromHtml("", "https://synthshop.mybigcommerce.com/")).toBe("bigcommerce");
+    expect(
+      detectPlatformFromHtml(
+        '<html><head><img src="https://cdn11.bigcommerce.com/s-abc123/images/stencil/logo.png" /></head></html>'
+      )
+    ).toBe("bigcommerce");
+
+    expect(detectPlatformFromHtml("", "https://artist.wixsite.com/store")).toBe("wix");
+    expect(
+      detectPlatformFromHtml(
+        '<html><head><meta name="generator" content="Wix.com Website Builder" /><script src="https://static.wixstatic.com/app.js"></script></head></html>'
+      )
+    ).toBe("wix");
+
+    // Expanded COMMON_SITEMAP_PATHS are present and reachable with default maxCandidates
+    expect(COMMON_SITEMAP_PATHS).toContain("/xmlsitemap.php");
+    expect(COMMON_SITEMAP_PATHS).toContain("/store-products-sitemap.xml");
+    expect(COMMON_SITEMAP_PATHS).toContain("/sitemaps/sitemap.xml");
+    expect(COMMON_SITEMAP_PATHS).toContain("/sitemap.ols.xml");
+
+    const { fetcher: olsFetcher } = makeMockFetcher({
+      "https://ols-shop.example.org/sitemap.ols.xml": {
+        contentType: "application/xml",
+        body: "<urlset><url><loc>https://ols-shop.example.org/product/1</loc></url></urlset>",
+      },
+    });
+    const olsRes = await probeSitemaps({
+      baseUrl: "https://ols-shop.example.org/",
+      fetcher: olsFetcher,
+    });
+    expect(olsRes.sitemapUrl).toBe("https://ols-shop.example.org/sitemap.ols.xml");
+    expect(olsRes.totalEntries).toBe(1);
   });
 });

@@ -41,6 +41,8 @@ export const ECOMMERCE_TRACKING_PARAMS = [
   "pr_rec_pid",
   "pr_ref_pid",
   "pr_seq",
+  "currency",
+  "country",
 ] as const;
 
 export interface CanonicalizeUrlOptions {
@@ -125,4 +127,140 @@ export function clampPublishedAtIso(
   maxSkewMs: number = MAX_FUTURE_PUBLISH_SKEW_MS
 ): string {
   return clampPublishedAtDate(input, referenceNow, maxSkewMs).toISOString();
+}
+
+/**
+ * Resolves a raw relative or absolute URL against `baseUrl` and returns its normalized
+ * string form only when the resulting scheme is `http:` or `https:`; otherwise returns `null`.
+ */
+export function resolveAbsoluteHttpUrl(raw: string, baseUrl: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed, baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "me.uk",
+  "ac.uk",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.jp",
+  "ne.jp",
+  "or.jp",
+  "co.nz",
+  "net.nz",
+  "org.nz",
+  "com.br",
+  "com.mx",
+  "com.ar",
+  "co.za",
+  "co.kr",
+  "co.il",
+  "com.tr",
+  "com.sg",
+  "com.hk",
+  "com.tw",
+  "co.in",
+  "com.cn",
+  "co.id",
+  "com.my",
+  "com.ph",
+  "com.vn",
+  "com.co",
+  "com.pe",
+  "com.pl",
+  "com.ua",
+  "co.th",
+]);
+
+const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+function isIpLiteral(hostname: string): boolean {
+  return hostname.startsWith("[") || IPV4_LITERAL_RE.test(hostname);
+}
+
+function extractRegistrableDomain(hostname: string): string {
+  const normalized = hostname.toLowerCase().replace(/\.+$/, "");
+  if (isIpLiteral(normalized)) return normalized;
+  const parts = normalized.split(".").filter(Boolean);
+  if (parts.length <= 2) return parts.join(".");
+  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
+  if (TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+    return `${parts[parts.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+/**
+ * Returns true when both URLs use `http:`/`https:` and share the same registrable domain
+ * (accounting for common two-label public suffixes such as `.co.uk`, `.com.au`, and `.co.jp`).
+ */
+export function isSameRegistrableDomain(candidateUrl: string, originUrl: string): boolean {
+  try {
+    const candidate = new URL(candidateUrl);
+    const origin = new URL(originUrl);
+    if (candidate.protocol !== "http:" && candidate.protocol !== "https:") {
+      return false;
+    }
+    if (origin.protocol !== "http:" && origin.protocol !== "https:") {
+      return false;
+    }
+    const candHost = candidate.hostname.toLowerCase().replace(/\.+$/, "");
+    const originHost = origin.hostname.toLowerCase().replace(/\.+$/, "");
+    if (!candHost || !originHost) return false;
+    if (candHost === originHost) return true;
+    if (isIpLiteral(candHost) || isIpLiteral(originHost)) return false;
+    return extractRegistrableDomain(candHost) === extractRegistrableDomain(originHost);
+  } catch {
+    return false;
+  }
+}
+
+const NON_HTML_ASSET_EXT_RE =
+  /\.(?:pdf|zip|rar|7z|gz|tar|mp3|wav|flac|ogg|m4a|mp4|mov|webm|png|jpe?g|gif|webp|svg|ico|xml|txt|csv|docx?|xlsx?|pptx?|css|js|mjs|woff2?|ttf|eot|otf)$/i;
+
+function parseUrlSafely(rawUrl: string): URL | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    return new URL(trimmed);
+  } catch {
+    try {
+      return new URL(trimmed, "https://example.invalid");
+    } catch {
+      return null;
+    }
+  }
+}
+
+/**
+ * Returns true when a URL's pathname ends in a common non-HTML asset extension
+ * (images, audio/video, archives, documents, stylesheets, scripts, fonts, XML/CSV/TXT).
+ */
+export function isNonHtmlAssetUrl(url: string): boolean {
+  const parsed = parseUrlSafely(url);
+  if (!parsed) return false;
+  return NON_HTML_ASSET_EXT_RE.test(parsed.pathname);
+}
+
+const NON_PRODUCT_CHILD_SITEMAP_RE =
+  /(?:^|\/)(?:attachment|post|page|category|product_cat|product_tag|author|brand|yith_product_brand|news|video|blog)[_-]?sitemap\d*\.xml(?:\.gz)?(?:[?#]|$)|(?:^|\/)sitemap[_-](?:blogs?|pages?|collections?|categories|posts?|authors?)(?:[_-]\d+)?\.xml(?:\.gz)?(?:[?#]|$)|(?:^|\/)wp-sitemap-(?:posts-(?:post|page|attachment)|taxonomies-[^/]+|users)-\d+\.xml(?:\.gz)?(?:[?#]|$)|[?&]type=(?:categories|pages|brands|blogs?|news)\b/i;
+
+/**
+ * Returns true when a child sitemap URL lists only attachments, blog posts,
+ * categories, collections, brands, authors, or static pages rather than product detail URLs.
+ */
+export function isNonProductChildSitemapUrl(url: string): boolean {
+  return NON_PRODUCT_CHILD_SITEMAP_RE.test(url.trim());
 }

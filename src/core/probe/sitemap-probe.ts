@@ -8,6 +8,10 @@ export const COMMON_SITEMAP_PATHS = [
   "/sitemap_products_1.xml",
   "/wp-sitemap.xml",
   "/product-sitemap.xml",
+  "/store-products-sitemap.xml",
+  "/sitemaps/sitemap.xml",
+  "/xmlsitemap.php",
+  "/sitemap.ols.xml",
   "/sitemap.xml.gz",
 ] as const;
 
@@ -44,7 +48,7 @@ export async function probeSitemaps(params: ProbeSitemapsParams): Promise<Sitema
     }
   }
 
-  const maxCandidates = params.maxCandidates ?? 8;
+  const maxCandidates = params.maxCandidates ?? 12;
   const maxBytes = params.maxBytes ?? 4 * 1024 * 1024;
   let emptyFallback: SitemapProbeResult | null = null;
 

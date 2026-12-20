@@ -12,12 +12,19 @@ import {
   discoverFeedsFromHtml,
   estimateTokens,
   extractDocumentFromHtml,
+  extractHreflangAlternates,
   extractHtmlTagAttribute,
   extractLinksFromIndex,
   extractSubstackPostSlug,
   htmlToMarkdown,
   isFullContentFeed,
+  isNonHtmlAssetUrl,
+  isNonProductChildSitemapUrl,
+  isSameRegistrableDomain,
   parseFeed,
+  parseHtmlDocument,
+  pickPreferredLocaleUrl,
+  resolveAbsoluteHttpUrl,
   splitMarkdownForExtraction,
   stripHtmlToText,
 } from "../src/core/parse/index.js";
@@ -37,14 +44,109 @@ describe("url.ts utilities", () => {
 
     expect(
       canonicalizeUrl(
-        "https://shop.example.com/items/lp/?fbclid=1&srsltid=2&_pos=1&_sid=abc&keep=yes",
+        "https://shop.example.com/items/lp/?fbclid=1&srsltid=2&_pos=1&_sid=abc&currency=EUR&country=DE&keep=yes",
         { trackingParams: ECOMMERCE_TRACKING_PARAMS }
       )
     ).toBe("https://shop.example.com/items/lp?keep=yes");
+    expect(ECOMMERCE_TRACKING_PARAMS).toContain("currency");
+    expect(ECOMMERCE_TRACKING_PARAMS).toContain("country");
 
     expect(
       canonicalizeArticleUrl("https://label.substack.com/p/release-notes?utm_source=rss&r=xyz")
     ).toBe("https://label.substack.com/p/release-notes");
+  });
+
+  it("resolves absolute HTTP(S) URLs, checks registrable domains with two-label public suffixes, and filters assets/child sitemaps", () => {
+    expect(resolveAbsoluteHttpUrl("/products/maths", "https://shop.example.org/p/1")).toBe(
+      "https://shop.example.org/products/maths"
+    );
+    expect(resolveAbsoluteHttpUrl("//cdn.example.org/a.jpg", "https://shop.example.org/")).toBe(
+      "https://cdn.example.org/a.jpg"
+    );
+    expect(resolveAbsoluteHttpUrl("javascript:alert(1)", "https://shop.example.org/")).toBeNull();
+    expect(resolveAbsoluteHttpUrl("mailto:hi@example.org", "https://shop.example.org/")).toBeNull();
+    expect(resolveAbsoluteHttpUrl("   ", "https://shop.example.org/")).toBeNull();
+
+    // Registrable domain checks including common two-label public suffixes and IP literals
+    expect(
+      isSameRegistrableDomain("https://eu.shop.example.com/a", "https://www.example.com/")
+    ).toBe(true);
+    expect(isSameRegistrableDomain("https://eu.store.co.uk/a", "https://www.store.co.uk/")).toBe(
+      true
+    );
+    expect(isSameRegistrableDomain("https://other.co.uk/a", "https://store.co.uk/")).toBe(false);
+    expect(isSameRegistrableDomain("https://m.shop.com.au/a", "https://shop.com.au/")).toBe(true);
+    expect(isSameRegistrableDomain("https://other.com.au/a", "https://shop.com.au/")).toBe(false);
+    expect(isSameRegistrableDomain("https://sub.brand.co.jp/a", "https://brand.co.jp/")).toBe(true);
+    expect(isSameRegistrableDomain("http://1.2.3.4/a", "http://5.6.3.4/b")).toBe(false);
+    expect(isSameRegistrableDomain("http://1.2.3.4/a", "http://1.2.3.4/b")).toBe(true);
+    expect(isSameRegistrableDomain("javascript:alert(1)", "https://example.com/")).toBe(false);
+
+    // Non-HTML asset URL triage
+    expect(isNonHtmlAssetUrl("https://shop.example.org/manual.pdf?dl=1")).toBe(true);
+    expect(isNonHtmlAssetUrl("https://shop.example.org/img/cover.WEBP")).toBe(true);
+    expect(isNonHtmlAssetUrl("/assets/bundle.js")).toBe(true);
+    expect(isNonHtmlAssetUrl("https://shop.example.org/products/synth.html")).toBe(false);
+    expect(isNonHtmlAssetUrl("https://shop.example.org/products/synth")).toBe(false);
+
+    // Non-product child sitemap triage
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/post-sitemap.xml")).toBe(true);
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/product_cat-sitemap.xml")).toBe(
+      true
+    );
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/sitemap_blogs_1.xml")).toBe(true);
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/sitemap_collections_1.xml")).toBe(
+      true
+    );
+    expect(
+      isNonProductChildSitemapUrl("https://shop.example.org/wp-sitemap-taxonomies-category-1.xml")
+    ).toBe(true);
+    expect(
+      isNonProductChildSitemapUrl("https://shop.example.org/xmlsitemap.php?type=categories&page=1")
+    ).toBe(true);
+
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/product-sitemap.xml")).toBe(false);
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/sitemap_products_1.xml")).toBe(
+      false
+    );
+    expect(
+      isNonProductChildSitemapUrl("https://shop.example.org/wp-sitemap-posts-product-1.xml")
+    ).toBe(false);
+    expect(
+      isNonProductChildSitemapUrl("https://shop.example.org/xmlsitemap.php?type=products&page=1")
+    ).toBe(false);
+  });
+
+  it("extracts hreflang alternates and picks preferred locale URLs", () => {
+    const html = `<html><head>
+      <link rel="alternate" hreflang="de-DE" href="/de/synth" />
+      <link rel="alternate nofollow" hreflang="en-GB" href="https://shop.example.org/uk/synth" />
+      <link rel="alternate" hreflang="en" href="https://shop.example.org/en/synth" />
+      <link rel="alternate" hreflang="fr" href="javascript:alert(1)" />
+      <link rel="canonical" href="https://shop.example.org/en/synth" />
+    </head></html>`;
+
+    const alternates = extractHreflangAlternates(html, "https://shop.example.org/de/synth");
+    expect(alternates).toEqual([
+      { hreflang: "de-de", href: "https://shop.example.org/de/synth" },
+      { hreflang: "en-gb", href: "https://shop.example.org/uk/synth" },
+      { hreflang: "en", href: "https://shop.example.org/en/synth" },
+    ]);
+    expect(extractHreflangAlternates(parseHtmlDocument(html), "https://shop.example.org/")).toEqual(
+      alternates
+    );
+
+    expect(pickPreferredLocaleUrl(alternates, "en-GB")).toBe("https://shop.example.org/uk/synth");
+    expect(pickPreferredLocaleUrl(alternates, "de_DE")).toBe("https://shop.example.org/de/synth");
+    expect(pickPreferredLocaleUrl(alternates, "en-US")).toBe("https://shop.example.org/en/synth");
+    expect(
+      pickPreferredLocaleUrl(
+        [{ hreflang: "en-gb", href: "https://shop.example.org/uk/synth" }],
+        "en-US"
+      )
+    ).toBe("https://shop.example.org/uk/synth");
+    expect(pickPreferredLocaleUrl(alternates, "ja")).toBeNull();
+    expect(pickPreferredLocaleUrl(alternates, null)).toBeNull();
   });
 
   it("clamps future publication dates within skew and handles invalid inputs", () => {

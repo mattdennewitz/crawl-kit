@@ -4,12 +4,17 @@ import type { PageMetaTags } from "../parse/microdata.js";
 import type { ShopifyProductSummary } from "../parse/shopify-parser.js";
 import type { SitemapIndexEntry, SitemapUrlEntry } from "../parse/sitemap-parser.js";
 import type { ExtractedStructuredData } from "../parse/structured-data.js";
+import type { WooCommerceProductSummary } from "../parse/woocommerce-parser.js";
 
 export type PlatformHint =
   | "shopify"
   | "woocommerce"
+  | "bigcommerce"
   | "bigcartel"
+  | "magento"
+  | "shopware"
   | "squarespace"
+  | "wix"
   | "bandcamp"
   | "substack"
   | "ghost"
@@ -56,6 +61,7 @@ export interface StoreApiProbeResult {
   sampleCount: number;
   sampleProductUrls: string[];
   sampleProducts?: ShopifyProductSummary[];
+  sampleWooCommerceProducts?: WooCommerceProductSummary[];
 }
 
 export type PageDataStrategy =

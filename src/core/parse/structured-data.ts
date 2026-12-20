@@ -118,6 +118,40 @@ function buildFallbackMicrodataBuckets(
 export interface ExtractStructuredDataOptions {
   /** Optional pre-parsed DomDocument to avoid re-parsing HTML during fallback extraction. */
   doc?: DomDocument;
+  /** Optional base URL used to resolve relative URLs during DOM Microdata fallback extraction. */
+  baseUrl?: string;
+}
+
+const VOID_MICRODATA_TAGS = new Set(["meta", "link", "img", "input", "area"]);
+
+function hasMalformedMicrodata(doc: DomDocument): boolean {
+  for (const el of Array.from(doc.querySelectorAll("[itemtype]"))) {
+    if (el.getAttribute("itemscope") === null) {
+      return true;
+    }
+  }
+  for (const el of Array.from(doc.querySelectorAll("[itemscope]"))) {
+    if (VOID_MICRODATA_TAGS.has(el.tagName.toLowerCase())) {
+      return true;
+    }
+  }
+  return Array.from(doc.querySelectorAll("[itemref]")).length > 0;
+}
+
+function mergeMicrodataBuckets(
+  primary: Record<string, Record<string, unknown>[]>,
+  fallback: Record<string, Record<string, unknown>[]>
+): Record<string, Record<string, unknown>[]> {
+  const merged = Object.create(null) as Record<string, Record<string, unknown>[]>;
+  for (const [key, items] of Object.entries(primary)) {
+    if (!key || FORBIDDEN_RECORD_KEYS.has(key) || !Array.isArray(items)) continue;
+    merged[key] = items;
+  }
+  for (const [key, items] of Object.entries(fallback)) {
+    if (!key || FORBIDDEN_RECORD_KEYS.has(key) || !Array.isArray(items)) continue;
+    merged[key] = items;
+  }
+  return merged;
 }
 
 /**
@@ -143,6 +177,7 @@ export function extractStructuredData(
     return cachedDoc;
   };
 
+  let extractorThrew = false;
   try {
     const parsed = getSharedExtractor().parse(html);
     rawMetatags = parsed.metatags ?? {};
@@ -153,6 +188,7 @@ export function extractStructuredData(
       errors.push(...parsed.errors);
     }
   } catch (err) {
+    extractorThrew = true;
     errors.push({
       message: err instanceof Error ? err.message : String(err),
       format: "web-auto-extractor",
@@ -163,9 +199,33 @@ export function extractStructuredData(
     if (fallbackMeta.documentTitle) {
       rawMetatags.title = [fallbackMeta.documentTitle];
     }
-    const fallbackMicrodata = extractMicrodataItems(doc);
+    const fallbackMicrodata = extractMicrodataItems(doc, options.baseUrl);
     if (fallbackMicrodata.length > 0) {
       rawMicrodata = buildFallbackMicrodataBuckets(fallbackMicrodata);
+    }
+  }
+
+  // Recover Microdata via DOM parser when WebAutoExtractor yields empty microdata despite
+  // `[itemscope]` markup, or when malformed microdata (e.g. `<meta itemprop="itemCondition"
+  // itemtype="..." content="..."/>` without `itemscope`, void `[itemscope]`, or `[itemref]`)
+  // causes WebAutoExtractor's SAX stack to mis-nest or drop sibling properties.
+  if (!extractorThrew && /\bitemscope\b/i.test(html)) {
+    const hasEmptyMicrodata = Object.keys(rawMicrodata).length === 0;
+    const mayHaveMalformedMicrodata = /\b(?:itemtype|itemref)\b/i.test(html);
+    if (hasEmptyMicrodata || mayHaveMalformedMicrodata) {
+      const doc = getDoc();
+      const shouldRecover =
+        (hasEmptyMicrodata && Array.from(doc.querySelectorAll("[itemscope]")).length > 0) ||
+        hasMalformedMicrodata(doc);
+      if (shouldRecover) {
+        const fallbackItems = extractMicrodataItems(doc, options.baseUrl);
+        if (fallbackItems.length > 0) {
+          const fallbackBuckets = buildFallbackMicrodataBuckets(fallbackItems);
+          rawMicrodata = hasEmptyMicrodata
+            ? fallbackBuckets
+            : mergeMicrodataBuckets(rawMicrodata, fallbackBuckets);
+        }
+      }
     }
   }
 

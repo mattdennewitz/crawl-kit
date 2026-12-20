@@ -100,6 +100,8 @@ export function detectPlatformFromHtml(html: string, url?: string): PlatformHint
       if (host === "bandcamp.com" || host.endsWith(".bandcamp.com")) return "bandcamp";
       if (host.endsWith(".bigcartel.com")) return "bigcartel";
       if (host.endsWith(".myshopify.com")) return "shopify";
+      if (host.endsWith(".mybigcommerce.com")) return "bigcommerce";
+      if (host.endsWith(".wixsite.com")) return "wix";
       if (host.endsWith(".beehiiv.com")) return "beehiiv";
       if (host.endsWith(".buttondown.email") || host.endsWith(".buttondown.com")) {
         return "buttondown";
@@ -130,11 +132,45 @@ export function detectPlatformFromHtml(html: string, url?: string): PlatformHint
   if (/woocommerce|wc-add-to-cart|wc_cart_fragments/.test(topLower)) {
     return "woocommerce";
   }
+  if (
+    hasGeneratorMeta(headLower, "bigcommerce") ||
+    /cdn\d*\.bigcommerce\.com|bigcommerce\.com\/s-[a-z0-9]+|window\.bcdata\b|stencil-utils/.test(
+      topLower
+    ) ||
+    /cdn\d*\.bigcommerce\.com|window\.bcdata\b/.test(tailLower)
+  ) {
+    return "bigcommerce";
+  }
   if (headLower.includes("bigcartel.com")) {
     return "bigcartel";
   }
+  if (
+    hasGeneratorMeta(headLower, "magento") ||
+    /text\/x-magento-init|mage\/cookies|mage\/requirejs|\/static\/frontend\/|\/media\/catalog\/product\/|magento_catalog|magento_ui|varien\/js\.js/.test(
+      topLower
+    ) ||
+    /text\/x-magento-init|mage\/cookies|mage\/requirejs/.test(tailLower)
+  ) {
+    return "magento";
+  }
+  if (
+    hasGeneratorMeta(headLower, "shopware") ||
+    /\/bundles\/storefront\/|sw-cms-section|sw-cms-block|\/widgets\/checkout\/info|shopware-storefront|window\.shopware\b/.test(
+      topLower
+    ) ||
+    /\/bundles\/storefront\//.test(tailLower)
+  ) {
+    return "shopware";
+  }
   if (/squarespace\.com|sqs-add-to-cart|static1\.squarespace\.com/.test(topLower)) {
     return "squarespace";
+  }
+  if (
+    hasGeneratorMeta(headLower, "wix.com") ||
+    hasGeneratorMeta(headLower, "wix") ||
+    /static\.wixstatic\.com|static\.parastorage\.com|wix-thunderbolt|x-wix-/.test(topLower)
+  ) {
+    return "wix";
   }
   if (
     topLower.includes("data-tralbum") ||

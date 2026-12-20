@@ -1,17 +1,13 @@
 import type { Fetcher } from "../fetch/fetcher.js";
 import { assertSafeUrl } from "../fetch/ssrf.js";
 import { parseShopifyProductsJson } from "../parse/shopify-parser.js";
+import { parseWooCommerceProductsJson } from "../parse/woocommerce-parser.js";
 import type { PlatformHint, StoreApiProbeResult } from "./types.js";
 
 export interface ProbeStoreApisParams {
   baseUrl: string;
   platform?: PlatformHint;
   fetcher: Fetcher;
-}
-
-interface RawWooStoreProduct {
-  permalink?: string;
-  slug?: string;
 }
 
 function safeOrigin(url: string, fallbackOrigin: string): string {
@@ -71,31 +67,32 @@ export async function probeStoreApis(params: ProbeStoreApisParams): Promise<Stor
         const finalOrigin = safeOrigin(res.finalUrl, origin);
         const parsed = JSON.parse(res.body) as unknown;
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const urls = (parsed as unknown[])
-            .map((raw) => {
-              if (!raw || typeof raw !== "object") return null;
-              const p = raw as RawWooStoreProduct;
-              const rawPermalink = typeof p.permalink === "string" ? p.permalink.trim() : "";
-              if (/^https?:\/\//i.test(rawPermalink)) {
-                try {
-                  return assertSafeUrl(rawPermalink).toString();
-                } catch {
-                  // fall through to slug fallback
+          const products = parseWooCommerceProductsJson(parsed, finalOrigin);
+          const safeProducts = products
+            .map((product) => {
+              try {
+                const safeUrl = assertSafeUrl(product.url).toString();
+                return safeUrl === product.url ? product : { ...product, url: safeUrl };
+              } catch {
+                if (product.slug) {
+                  return {
+                    ...product,
+                    url: `${finalOrigin}/product/${encodeURIComponent(product.slug)}/`,
+                  };
                 }
+                return null;
               }
-              if (typeof p.slug === "string" && p.slug) {
-                return `${finalOrigin}/product/${encodeURIComponent(p.slug)}/`;
-              }
-              return null;
             })
-            .filter((u): u is string => Boolean(u));
+            .filter((p): p is NonNullable<typeof p> => Boolean(p));
 
-          if (urls.length > 0) {
+          if (safeProducts.length > 0) {
+            const sampleWoo = safeProducts.slice(0, 5);
             return {
               apiType: "woocommerce_store_api",
               endpointUrl: `${finalOrigin}/wp-json/wc/store/v1/products`,
               sampleCount: parsed.length,
-              sampleProductUrls: urls.slice(0, 5),
+              sampleProductUrls: sampleWoo.map((p) => p.url),
+              sampleWooCommerceProducts: sampleWoo,
             };
           }
         }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   discoverFeedsFromHtml,
+  extractCleanDomText,
   extractDocumentFromHtml,
   extractJsonLdNodes,
   extractMetaTags,
@@ -14,6 +15,7 @@ import {
   parseRobotsTxt,
   parseShopifyProductsJson,
   parseSitemapXml,
+  parseWooCommerceProductsJson,
 } from "../src/core/parse/index.js";
 
 describe("JSON-LD, Microdata, and Meta parsers", () => {
@@ -652,5 +654,223 @@ describe("Robots, Sitemap, Shopify, and Document extractors", () => {
     expect(microItems).toHaveLength(1);
     expect(microItems[0]?.type).toEqual(["https://schema.org/MusicAlbum"]);
     expect(microItems[0]?.properties.name).toEqual(["Album X"]);
+  });
+
+  it("recovers malformed ShopLightspeed microdata, empty microdata with [itemscope], and [itemref] in extractStructuredData", () => {
+    const shopLightspeedHtml = `<!doctype html>
+    <html>
+      <head><title>Make Noise Optomix</title></head>
+      <body>
+        <div itemscope itemtype="https://schema.org/Product">
+          <meta itemprop="name" content="Make Noise Optomix" />
+          <meta itemprop="sku" content="P-1163" />
+          <div itemprop="offers" itemscope itemtype="https://schema.org/Offer">
+            <meta itemprop="priceCurrency" content="USD" />
+            <meta itemprop="price" content="215.00" />
+            <meta itemprop="itemCondition" itemtype="https://schema.org/OfferItemCondition" content="https://schema.org/NewCondition"/>
+            <meta itemprop="availability" content="https://schema.org/OutOfStock"/>
+            <meta itemprop="url" content="https://www.controlvoltage.net/make-noise-optomix.html" />
+          </div>
+        </div>
+      </body>
+    </html>`;
+
+    const structured = extractStructuredData(shopLightspeedHtml);
+    expect(structured.microdata.Product).toHaveLength(1);
+    const product = structured.microdata.Product?.[0];
+    expect(product?.name).toBe("Make Noise Optomix");
+    expect(product?.sku).toBe("P-1163");
+    const offer = product?.offers as Record<string, unknown>;
+    expect(offer).toMatchObject({
+      "@type": "Offer",
+      priceCurrency: "USD",
+      price: "215.00",
+      itemCondition: "https://schema.org/NewCondition",
+      availability: "https://schema.org/OutOfStock",
+      url: "https://www.controlvoltage.net/make-noise-optomix.html",
+    });
+
+    // Empty microdata from WebAutoExtractor (untyped itemscope) still recovered via DOM fallback
+    const untypedScopeHtml = `<html><body><div itemscope><span itemprop="name">Untyped Item</span></div></body></html>`;
+    const untyped = extractStructuredData(untypedScopeHtml);
+    expect(untyped.microdata.unknown?.[0]?.name).toBe("Untyped Item");
+
+    // itemref properties are recovered even when WebAutoExtractor does not throw
+    const itemrefHtml = `<html><body>
+      <div id="ext-price"><span itemprop="price">199.00</span></div>
+      <div itemscope itemtype="https://schema.org/Product" itemref="ext-price">
+        <span itemprop="name">Ref Synth</span>
+      </div>
+    </body></html>`;
+    const withRef = extractStructuredData(itemrefHtml);
+    expect(withRef.microdata.Product?.[0]?.price).toBe("199.00");
+  });
+
+  it("parses WooCommerce Store API JSON and enriches Shopify variants with optional inventoryPolicy and featuredImage", () => {
+    const wooProducts = parseWooCommerceProductsJson(
+      [
+        null,
+        {
+          id: 401,
+          name: "Make Noise Maths &amp; Patch Cable",
+          slug: "make-noise-maths",
+          type: "variable",
+          permalink: "https://shop.example.org/product/make-noise-maths/",
+          sku: "MN-MATHS",
+          short_description: "<p>Dual function generator</p>",
+          description: "<p>Full description</p>",
+          on_sale: true,
+          prices: {
+            price: "27900",
+            regular_price: "29900",
+            sale_price: "27900",
+            price_range: { min_amount: "27900", max_amount: "31900" },
+            currency_code: "usd",
+            currency_minor_unit: 2,
+          },
+          is_in_stock: true,
+          is_on_backorder: false,
+          is_purchasable: true,
+          images: [
+            { src: "//cdn.example.org/maths-1.jpg" },
+            { src: "https://cdn.example.org/maths-2.jpg" },
+          ],
+          categories: [{ id: 10, name: "Eurorack &amp; Modular", slug: "eurorack" }],
+          brands: [{ id: 20, name: "Make Noise", slug: "make-noise" }],
+          tags: [{ id: 30, name: "Analog", slug: "analog" }],
+          variations: [
+            { id: 402, attributes: [{ name: "Panel", value: "Black &amp; Gold" }] },
+            { id: 403, attributes: [{ name: "Panel", value: "Silver" }] },
+          ],
+        },
+        {
+          id: 404,
+          name: "JPY Synth",
+          slug: "jpy-synth",
+          permalink: "http:bad-permalink",
+          prices: {
+            price: "45000",
+            currency_code: "JPY",
+            currency_minor_unit: 0,
+          },
+          is_in_stock: false,
+          is_on_backorder: true,
+          is_purchasable: true,
+        },
+        {
+          id: 405,
+          name: "Low Cent Item",
+          slug: "low-cent",
+          prices: { price: "5", currency_code: "EUR", currency_minor_unit: 2 },
+        },
+      ],
+      "https://shop.example.org/wp-json/wc/store/v1/products"
+    );
+
+    expect(wooProducts).toHaveLength(3);
+    expect(wooProducts[0]).toEqual({
+      id: 401,
+      slug: "make-noise-maths",
+      url: "https://shop.example.org/product/make-noise-maths/",
+      name: "Make Noise Maths & Patch Cable",
+      type: "variable",
+      sku: "MN-MATHS",
+      shortDescriptionHtml: "<p>Dual function generator</p>",
+      descriptionHtml: "<p>Full description</p>",
+      price: "279.00",
+      regularPrice: "299.00",
+      salePrice: "279.00",
+      priceMinorUnits: 27900,
+      regularPriceMinorUnits: 29900,
+      salePriceMinorUnits: 27900,
+      minPrice: "279.00",
+      maxPrice: "319.00",
+      currencyCode: "USD",
+      currencyMinorUnit: 2,
+      onSale: true,
+      isInStock: true,
+      isOnBackorder: false,
+      isPurchasable: true,
+      images: ["https://cdn.example.org/maths-1.jpg", "https://cdn.example.org/maths-2.jpg"],
+      categories: [{ id: 10, name: "Eurorack & Modular", slug: "eurorack" }],
+      brands: [{ id: 20, name: "Make Noise", slug: "make-noise" }],
+      tags: [{ id: 30, name: "Analog", slug: "analog" }],
+      variations: [
+        { id: 402, attributes: [{ name: "Panel", value: "Black & Gold" }] },
+        { id: 403, attributes: [{ name: "Panel", value: "Silver" }] },
+      ],
+    });
+    expect(wooProducts[1]?.url).toBe("https://shop.example.org/product/jpy-synth/");
+    expect(wooProducts[1]?.price).toBe("45000");
+    expect(wooProducts[1]?.isInStock).toBe(false);
+    expect(wooProducts[1]?.isOnBackorder).toBe(true);
+    expect(wooProducts[2]?.price).toBe("0.05");
+
+    // Enriched Shopify variants preserve inventoryPolicy and featuredImage when present
+    const shopifyProducts = parseShopifyProductsJson(
+      {
+        products: [
+          {
+            id: 10,
+            handle: "optomix",
+            title: "Optomix",
+            variants: [
+              {
+                id: 101,
+                title: "Black",
+                price: "215.00",
+                available: true,
+                inventory_policy: "continue",
+                featured_image: { src: "//cdn.shopify.com/optomix-black.jpg" },
+              },
+              {
+                id: 102,
+                title: "Silver",
+                price: "215.00",
+                available: false,
+                featured_image: null,
+              },
+            ],
+          },
+        ],
+      },
+      "https://shop.example.org"
+    );
+
+    expect(shopifyProducts[0]?.variants[0]?.inventoryPolicy).toBe("continue");
+    expect(shopifyProducts[0]?.variants[0]?.featuredImage).toBe(
+      "https://cdn.shopify.com/optomix-black.jpg"
+    );
+    expect("inventoryPolicy" in (shopifyProducts[0]?.variants[1] ?? {})).toBe(false);
+    expect("featuredImage" in (shopifyProducts[0]?.variants[1] ?? {})).toBe(false);
+  });
+
+  it("extractCleanDomText preserves table-based layout content and strips non-visible tags", () => {
+    const legacyTableHtml = `<!doctype html>
+    <html>
+      <head>
+        <title>Hidden Head Title</title>
+        <style>.price { color: red; }</style>
+      </head>
+      <body>
+        <script>const hidden = "secret";</script>
+        <noscript>Enable JS</noscript>
+        <svg><text>SVG icon</text></svg>
+        <table>
+          <tr><td>Make Noise &amp; Maths</td><td>$299.00&nbsp;USD</td></tr>
+          <tr><td>In Stock</td><td>Ships&mdash;Today</td></tr>
+        </table>
+      </body>
+    </html>`;
+
+    const text = extractCleanDomText(legacyTableHtml);
+    expect(text).toBe("Make Noise & Maths\n$299.00 USD\nIn Stock\nShips—Today");
+    expect(text).not.toContain("Hidden Head Title");
+    expect(text).not.toContain("secret");
+    expect(text).not.toContain("SVG icon");
+
+    const fromDoc = extractCleanDomText(parseHtmlDocument(legacyTableHtml));
+    expect(fromDoc).toBe(text);
+    expect(extractCleanDomText("   ")).toBe("");
   });
 });

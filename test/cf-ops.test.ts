@@ -9,6 +9,7 @@ import {
   consumeDailyBudget,
   consumeDailyBudgetBatch,
   createCfBrowserFetcher,
+  createD1DailyBudgetStore,
   filterSeenUrlHashes,
   filterUnseenOrChangedUrls,
   getDailyBudgetUsage,
@@ -25,6 +26,7 @@ import {
   upsertSeenUrlsBatch,
   waitForDomainPoliteness,
 } from "../src/cf/index.js";
+import { DailyBudgetExhaustedError, wrapWithDailyBudget } from "../src/core/fetch/index.js";
 
 function wrapSqliteAsD1(db: DatabaseSync): D1LikeDatabase {
   const createStmt = (sql: string, boundArgs: unknown[] = []): D1LikePreparedStatement => {
@@ -739,5 +741,50 @@ describe("Cloudflare crawl-kit ops helpers", () => {
     await expect(cfLargeFetcher.fetch({ url: "https://shop.example.org/big" })).rejects.toThrow(
       /exceeded 10 bytes cap/
     );
+  });
+
+  it("createD1DailyBudgetStore integrates cleanly with wrapWithDailyBudget", async () => {
+    const rawDb = new DatabaseSync(":memory:");
+    rawDb.exec(CRAWL_OPS_SCHEMA_SQL);
+    const d1 = wrapSqliteAsD1(rawDb);
+
+    try {
+      const inner = {
+        async fetch(req: { url: string }) {
+          return {
+            status: 200,
+            finalUrl: req.url,
+            etag: null,
+            lastModified: null,
+            contentType: "text/html",
+            body: "ok",
+            notModified: false,
+            tierUsed: "context_dev" as const,
+          };
+        },
+      };
+
+      const guarded = wrapWithDailyBudget(inner, {
+        service: "context_dev",
+        limit: 3,
+        reserveChunkSize: 2,
+        store: createD1DailyBudgetStore(d1),
+        now: () => Date.parse("2026-12-20T12:00:00Z"),
+      });
+
+      await guarded.fetch({ url: "https://shop.example.org/1" });
+      await guarded.fetch({ url: "https://shop.example.org/2" });
+      await guarded.fetch({ url: "https://shop.example.org/3" });
+      await expect(guarded.fetch({ url: "https://shop.example.org/4" })).rejects.toBeInstanceOf(
+        DailyBudgetExhaustedError
+      );
+
+      expect(await getDailyBudgetUsage(d1, "context_dev", "2026-12-20")).toEqual({
+        usedCount: 3,
+        limitCount: 3,
+      });
+    } finally {
+      rawDb.close();
+    }
   });
 });

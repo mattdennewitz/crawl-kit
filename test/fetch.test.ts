@@ -1,12 +1,28 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createCfBrowserFetcher } from "../src/cf/browser-fetcher.js";
 import {
+  type ContextDevScrapeFetchResponse,
+  type ContextDevScrapeRequest,
+  DailyBudgetExhaustedError,
+  type DailyBudgetStore,
+  type FetchResponse,
+  type Fetcher,
   assertSafeUrl,
+  buildConditionalRequestHeaders,
+  createContextDevFetcher,
   createEscalatingFetcher,
   createHttpFetcher,
   createZyteFetcher,
   fetchTextCapped,
+  hydrateHtmlWithContextMetadata,
   isChallengeOrBlockedResponse,
+  isSameConditionalResourceUrl,
+  isValidatorWithinMaxAge,
+  sanitizeEtagHeader,
+  sanitizeHttpValidatorHeader,
+  sanitizeLastModifiedHeader,
+  stripConditionalRequestHeaders,
+  wrapWithDailyBudget,
 } from "../src/core/fetch/index.js";
 import {
   extractSubstackPostSlug,
@@ -1030,5 +1046,516 @@ describe("Fetcher transport and escalation", () => {
     expect(redirectedHeaders.get("cookie")).toBeNull();
     expect(redirectedHeaders.get("if-none-match")).toBe('"v1"');
     expect(redirectedHeaders.get("if-modified-since")).toBe("Wed, 21 Oct 2015 07:28:00 GMT");
+  });
+
+  it("createZyteFetcher excludes If-None-Match and If-Modified-Since from customHttpRequestHeaders", async () => {
+    const fetchFn = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          url: "https://shop.example.org/p/1",
+          statusCode: 200,
+          httpResponseBody: Buffer.from("<html>ok</html>").toString("base64"),
+          httpResponseHeaders: [{ name: "Content-Type", value: "text/html" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      )
+    );
+    const zyte = createZyteFetcher({
+      apiKey: "secret",
+      fetchFn: fetchFn as unknown as typeof fetch,
+    });
+
+    await zyte.fetch({
+      url: "https://shop.example.org/p/1",
+      headers: {
+        "If-None-Match": '"etag-1"',
+        "if-modified-since": "Mon, 01 Dec 2026 00:00:00 GMT",
+        Host: "spoofed.example.org",
+        Accept: "text/html",
+        "X-Custom": "keep-me",
+      },
+    });
+
+    const sentPayload = JSON.parse(String(fetchFn.mock.calls[0]?.[1]?.body ?? "{}")) as {
+      customHttpRequestHeaders?: Array<{ name: string; value: string }>;
+    };
+    expect(sentPayload.customHttpRequestHeaders).toEqual([
+      { name: "Accept", value: "text/html" },
+      { name: "X-Custom", value: "keep-me" },
+    ]);
+  });
+
+  it("detects Shopify /password lockouts and Akamai, DataDome, Sucuri, and PerimeterX blocks without false positives", () => {
+    const makeRes = (overrides: Partial<FetchResponse>): FetchResponse => ({
+      status: 200,
+      finalUrl: "https://shop.example.org/products/synth-1",
+      etag: null,
+      lastModified: null,
+      contentType: "text/html",
+      body: "",
+      notModified: false,
+      tierUsed: "http",
+      ...overrides,
+    });
+
+    // Shopify /password lockout via hidden form_type input
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          finalUrl: "https://shop.example.org/password",
+          body: '<form method="post" action="/password"><input type="hidden" name="form_type" value="storefront_password" /></form>',
+        })
+      )
+    ).toBe(true);
+
+    // Shopify /password lockout via myshopify redirect
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          finalUrl: "https://closed-shop.myshopify.com/password",
+          body: "<html><head><title>Opening soon</title></head><body><p>Enter using password</p></body></html>",
+        })
+      )
+    ).toBe(true);
+
+    // Non-Shopify /password blog post should NOT false-positive
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          finalUrl: "https://blog.example.org/password",
+          body: "<html><head><title>Password security</title></head><body><p>Use a password manager.</p></body></html>",
+        })
+      )
+    ).toBe(false);
+
+    // Akamai Bot Manager challenge and EdgeSuite Access Denied
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          body: '<html><body><script src="/_sec/cp_challenge/sec-3-9.js"></script></body></html>',
+        })
+      )
+    ).toBe(true);
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          body: '<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1>You don\'t have permission to access "http://shop.example.org/" on this server.<p>Reference&#32;#18.a4f23b17.1700000000.12345</p></body></html>',
+        })
+      )
+    ).toBe(true);
+
+    // DataDome captcha-delivery interstitial vs passive telemetry script
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          body: '<iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=abc"></iframe>',
+        })
+      )
+    ).toBe(true);
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          body: '<html><head><script src="https://js.datadome.co/tags.js"></script></head><body><h1>Synth Shop</h1></body></html>',
+        })
+      )
+    ).toBe(false);
+
+    // Sucuri CloudProxy Website Firewall
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          body: "<html><head><title>Sucuri WebSite Firewall - Access Denied</title></head><body>Contact cloudproxy@sucuri.net</body></html>",
+        })
+      )
+    ).toBe(true);
+
+    // PerimeterX / HUMAN Security captcha vs passive telemetry
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          body: '<html><head><title>Access to this page has been denied</title></head><body><div id="px-captcha"></div><p>Press &amp; Hold</p></body></html>',
+        })
+      )
+    ).toBe(true);
+    expect(
+      isChallengeOrBlockedResponse(
+        makeRes({
+          body: "<html><head><script>window._pxAppId = 'PX12345';</script></head><body><h1>Open Product Page</h1></body></html>",
+        })
+      )
+    ).toBe(false);
+  });
+});
+
+describe("Context.dev scrape fetcher and metadata hydration", () => {
+  it("sends scrape request payload, returns tierUsed context_dev, parses changes, and hydrates metadata", async () => {
+    let capturedBody: Record<string, unknown> | null = null;
+    const fetchFn: typeof fetch = async (_url, init) => {
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          url: "https://shop.example.org/products/synth-1",
+          formats: {
+            html: {
+              requested: true,
+              success: true,
+              data: "<main><h1>Analog Synth</h1></main>",
+            },
+            markdown: { requested: true, success: true, data: "# Analog Synth\n$499.00" },
+            changes: {
+              requested: true,
+              success: true,
+              data: {
+                status: "changed",
+                previousScrapeAt: "2026-12-16T00:00:00Z",
+                contentHash: "sha256-xyz",
+                diff: "- $549.00\n+ $499.00",
+                checks: { content: "changed", etag: "unchanged" },
+              },
+            },
+          },
+          metadata: {
+            statusCode: 200,
+            title: "Analog Synth",
+            description: "Semi-modular analog synthesizer",
+            canonicalUrl: "https://shop.example.org/products/synth-1",
+            alternates: [{ hreflang: "en-us", href: "https://shop.example.org/products/synth-1" }],
+            openGraph: {
+              siteName: "Synth Shop",
+              image: "https://shop.example.org/img/synth.jpg",
+            },
+            additionalMeta: {
+              "product:price:amount": "499.00",
+              "product:price:currency": "USD",
+              "twitter:card": "summary_large_image",
+            },
+            jsonLd: [
+              {
+                "@context": "https://schema.org",
+                "@type": "Product",
+                name: "Analog Synth",
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+
+    const fetcher = createContextDevFetcher({
+      apiKey: "ctx_secret",
+      defaultCountry: "us",
+      defaultChangesStreamId: "catalog",
+      defaultChangesCompareBy: ["content", "etag"],
+      fetchFn,
+    });
+
+    expect(fetcher.supportedTiers).toEqual(["context_dev"]);
+    expect(fetcher.capabilities).toEqual({
+      browser: true,
+      networkCapture: false,
+      productExtraction: false,
+    });
+
+    const req: ContextDevScrapeRequest = {
+      url: "https://shop.example.org/products/synth-1",
+    };
+    const res = (await fetcher.fetch(req)) as ContextDevScrapeFetchResponse;
+
+    expect(capturedBody).toEqual({
+      url: "https://shop.example.org/products/synth-1",
+      formats: { html: true, markdown: true, changes: true },
+      sharedParams: { mainContentOnly: true, country: "US" },
+      changesParams: { diff: true, compareBy: ["content", "etag"], streamId: "catalog" },
+      timeoutOpts: { milliseconds: 40_000, behavior: "fail" },
+    });
+    expect(res.tierUsed).toBe("context_dev");
+    expect(res.status).toBe(200);
+    expect(res.markdown).toBe("# Analog Synth\n$499.00");
+    expect(res.contextChanges).toEqual({
+      status: "changed",
+      previousScrapeAt: "2026-12-16T00:00:00Z",
+      contentHash: "sha256-xyz",
+      diff: "- $549.00\n+ $499.00",
+      checks: { content: "changed", etag: "unchanged" },
+    });
+    expect(res.body).toContain("<title>Analog Synth</title>");
+    expect(res.body).toContain('rel="canonical" href="https://shop.example.org/products/synth-1"');
+    expect(res.body).toContain('hreflang="en-us"');
+    expect(res.body).toContain('property="og:site_name" content="Synth Shop"');
+    expect(res.body).toContain('property="product:price:amount" content="499.00"');
+    expect(res.body).toContain('name="twitter:card" content="summary_large_image"');
+    expect(res.body).toContain('type="application/ld+json"');
+  });
+
+  it("handles NOT_FOUND/WEBSITE_BLOCKED, XML/sitemap defaults, escalating routing, and deduplicates hydrated JSON-LD", async () => {
+    const blockedContext = createContextDevFetcher({
+      apiKey: "ctx_secret",
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            url: "https://shop.example.org/blocked",
+            html: { requested: true, success: false, data: null, error_code: "WEBSITE_BLOCKED" },
+            changes: { requested: true, success: false, data: null, error_code: "WEBSITE_BLOCKED" },
+            metadata: {},
+          }),
+          { status: 200 }
+        ),
+    });
+
+    const fallbackHttp = createHttpFetcher({
+      fetchText: async (url) => ({
+        status: 200,
+        finalUrl: url,
+        etag: null,
+        lastModified: null,
+        contentType: "text/html",
+        body: "<html><body>Recovered</body></html>",
+        notModified: false,
+      }),
+    });
+
+    const escalating = createEscalatingFetcher([blockedContext, fallbackHttp]);
+    const escalated = await escalating.fetch({ url: "https://shop.example.org/blocked" });
+    expect(escalated.status).toBe(200);
+    expect(escalated.body).toContain("Recovered");
+
+    // XML/sitemap URL disables markdown, changes, and mainContentOnly by default
+    let sitemapPayload: Record<string, unknown> | null = null;
+    const sitemapFetcher = createContextDevFetcher({
+      apiKey: "ctx_secret",
+      fetchFn: async (_url, init) => {
+        sitemapPayload = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            formats: { html: { data: '<?xml version="1.0"?><urlset></urlset>' } },
+            metadata: { title: "Should not hydrate XML" },
+          }),
+          { status: 200 }
+        );
+      },
+    });
+    const smRes = await sitemapFetcher.fetch({ url: "https://shop.example.org/xmlsitemap.php" });
+    expect(sitemapPayload).toMatchObject({
+      formats: { html: true },
+      sharedParams: { mainContentOnly: false },
+    });
+    expect((sitemapPayload as { changesParams?: unknown } | null)?.changesParams).toBeUndefined();
+    expect(smRes.body).toBe('<?xml version="1.0"?><urlset></urlset>');
+
+    // hydrateHtmlWithContextMetadata skips pretty-printed duplicate JSON-LD while injecting missing ones
+    const existingHtml = `<html><head>
+      <script type="application/ld+json">
+        {
+          "@type": "BreadcrumbList",
+          "name": "Nav"
+        }
+      </script>
+    </head><body><main>Hi</main></body></html>`;
+    const hydrated = hydrateHtmlWithContextMetadata(existingHtml, {
+      jsonLd: [
+        { "@type": "BreadcrumbList", name: "Nav" },
+        { "@type": "Article", headline: "Recovered" },
+      ],
+    });
+    expect(hydrated.match(/application\/ld\+json/g)).toHaveLength(2);
+    expect(hydrated).toContain('"Article"');
+  });
+});
+
+describe("HTTP conditional GET safety utilities", () => {
+  it("sanitizes ETag and Last-Modified headers safely", () => {
+    expect(sanitizeHttpValidatorHeader('  "abc"  ')).toBe('"abc"');
+    expect(sanitizeHttpValidatorHeader('"abc"\r\nX-Inject: 1')).toBeNull();
+    expect(sanitizeHttpValidatorHeader("non-ascii-é")).toBeNull();
+    expect(sanitizeHttpValidatorHeader("x".repeat(600))).toBeNull();
+
+    expect(sanitizeEtagHeader('W/"v1-abc"')).toBe('W/"v1-abc"');
+    expect(sanitizeEtagHeader("*")).toBeNull();
+
+    expect(sanitizeLastModifiedHeader("Mon, 01 Dec 2026 00:00:00 GMT")).toBe(
+      "Mon, 01 Dec 2026 00:00:00 GMT"
+    );
+    expect(sanitizeLastModifiedHeader("1234567890")).toBeNull();
+    expect(sanitizeLastModifiedHeader("not a date")).toBeNull();
+  });
+
+  it("checks maxAge with clock skew guard, builds/strips conditional headers, and compares resource URLs", () => {
+    const now = Date.parse("2026-12-20T12:00:00Z");
+    expect(isValidatorWithinMaxAge("2026-12-20T11:00:00Z", 2 * 3600_000, now)).toBe(true);
+    expect(isValidatorWithinMaxAge("2026-12-20T09:00:00Z", 2 * 3600_000, now)).toBe(false);
+    // Within 60s forward clock skew is allowed, beyond 60s is rejected
+    expect(isValidatorWithinMaxAge(new Date(now + 30_000), 3600_000, now)).toBe(true);
+    expect(isValidatorWithinMaxAge(new Date(now + 120_000), 3600_000, now)).toBe(false);
+
+    expect(
+      buildConditionalRequestHeaders({
+        etag: '"e1"',
+        lastModified: "Mon, 01 Dec 2026 00:00:00 GMT",
+        validatedAt: "2026-12-20T11:30:00Z",
+        maxAgeMs: 3600_000,
+        nowMs: now,
+      })
+    ).toEqual({
+      "If-None-Match": '"e1"',
+      "If-Modified-Since": "Mon, 01 Dec 2026 00:00:00 GMT",
+    });
+
+    expect(
+      buildConditionalRequestHeaders({
+        etag: '"e1"',
+        validatedAt: "2026-12-18T00:00:00Z",
+        maxAgeMs: 3600_000,
+        nowMs: now,
+      })
+    ).toBeUndefined();
+
+    expect(
+      stripConditionalRequestHeaders({
+        "if-none-match": '"e1"',
+        "If-Modified-Since": "Mon, 01 Dec 2026 00:00:00 GMT",
+        Accept: "text/html",
+      })
+    ).toEqual({ Accept: "text/html" });
+    expect(stripConditionalRequestHeaders({ "If-None-Match": '"e1"' })).toBeUndefined();
+
+    expect(
+      isSameConditionalResourceUrl(
+        "http://www.example.org:80/products/synth/?b=2&a=1",
+        "https://example.org:443/products/synth?a=1&b=2"
+      )
+    ).toBe(true);
+    expect(
+      isSameConditionalResourceUrl(
+        "https://www.example.org/products/synth",
+        "https://www.example.org/password"
+      )
+    ).toBe(false);
+    expect(
+      isSameConditionalResourceUrl(
+        "https://www.example.org/products/synth",
+        "https://eu.example.org/products/synth"
+      )
+    ).toBe(false);
+  });
+});
+
+describe("wrapWithDailyBudget", () => {
+  function makeOkFetcher(failOnUrls = new Set<string>()): Fetcher {
+    return {
+      capabilities: { browser: true },
+      supportedTiers: ["context_dev"],
+      async fetch(request) {
+        if (failOnUrls.has(request.url)) {
+          throw new Error(`Transient error for ${request.url}`);
+        }
+        return {
+          status: 200,
+          finalUrl: request.url,
+          etag: null,
+          lastModified: null,
+          contentType: "text/html",
+          body: "ok",
+          notModified: false,
+          tierUsed: "context_dev",
+        };
+      },
+    };
+  }
+
+  it("batches credit reservations, coalesces concurrent refills, and falls back to 1-credit boolean grants", async () => {
+    let remaining = 7;
+    const consumeCalls: Array<{ count: number; date: string }> = [];
+    const store: DailyBudgetStore = {
+      async consume(_service, _limit, count, date) {
+        consumeCalls.push({ count, date });
+        await new Promise((r) => setTimeout(r, 10));
+        if (remaining >= count) {
+          remaining -= count;
+          return true;
+        }
+        return false;
+      },
+    };
+
+    const guarded = wrapWithDailyBudget(makeOkFetcher(), {
+      service: "context_dev",
+      limit: 7,
+      reserveChunkSize: 5,
+      store,
+      now: () => Date.parse("2026-12-20T10:00:00Z"),
+    });
+
+    // 5 concurrent calls should coalesce into a single store.consume(count=5) call
+    await Promise.all(
+      Array.from({ length: 5 }, (_, i) => guarded.fetch({ url: `https://example.org/${i}` }))
+    );
+    expect(consumeCalls).toEqual([{ count: 5, date: "2026-12-20" }]);
+
+    // Next 2 calls fail chunk=5 and fall back to count=1 twice
+    await guarded.fetch({ url: "https://example.org/5" });
+    await guarded.fetch({ url: "https://example.org/6" });
+    expect(remaining).toBe(0);
+
+    // 8th call throws DailyBudgetExhaustedError
+    await expect(guarded.fetch({ url: "https://example.org/7" })).rejects.toBeInstanceOf(
+      DailyBudgetExhaustedError
+    );
+  });
+
+  it("supports numeric partial grants, refunds on error, and evicts stale credits on UTC date rollover", async () => {
+    let clockMs = Date.parse("2026-12-20T23:59:00Z");
+    const usedByKey = new Map<string, number>();
+    const refunds: Array<{ service: string; count: number; date: string }> = [];
+
+    const store: DailyBudgetStore = {
+      async consume(service, limit, count, date) {
+        const key = `${service}|${date}`;
+        const used = usedByKey.get(key) ?? 0;
+        const grant = Math.min(count, Math.max(0, limit - used));
+        if (grant > 0) {
+          usedByKey.set(key, used + grant);
+        }
+        return grant;
+      },
+      async refund(service, count, date) {
+        const key = `${service}|${date}`;
+        refunds.push({ service, count, date });
+        usedByKey.set(key, Math.max(0, (usedByKey.get(key) ?? 0) - count));
+      },
+    };
+
+    const guarded = wrapWithDailyBudget(makeOkFetcher(new Set(["https://example.org/fail"])), {
+      service: "zyte",
+      limit: 2,
+      reserveChunkSize: 5,
+      store,
+      now: () => clockMs,
+    });
+
+    // Failing fetch refunds credit back to local pool so 2 succeeding fetches still pass
+    await expect(guarded.fetch({ url: "https://example.org/fail" })).rejects.toThrow(/Transient/);
+    await guarded.fetch({ url: "https://example.org/ok-1" });
+    await guarded.fetch({ url: "https://example.org/ok-2" });
+    await expect(guarded.fetch({ url: "https://example.org/ok-3" })).rejects.toBeInstanceOf(
+      DailyBudgetExhaustedError
+    );
+
+    // Advance past UTC midnight -> fresh budget date
+    clockMs = Date.parse("2026-12-21T00:01:00Z");
+    const nextDayRes = await guarded.fetch({ url: "https://example.org/next-day" });
+    expect(nextDayRes.status).toBe(200);
+    expect(usedByKey.get("zyte|2026-12-21")).toBe(2);
+
+    // reserveChunkSize: 1 refunds directly to backing store on error
+    const unbatched = wrapWithDailyBudget(makeOkFetcher(new Set(["https://example.org/fail"])), {
+      service: "zyte_direct",
+      limit: 1,
+      reserveChunkSize: 1,
+      store,
+      now: () => clockMs,
+    });
+    await expect(unbatched.fetch({ url: "https://example.org/fail" })).rejects.toThrow(/Transient/);
+    expect(refunds).toEqual([{ service: "zyte_direct", count: 1, date: "2026-12-21" }]);
   });
 });

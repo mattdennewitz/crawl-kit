@@ -12,6 +12,8 @@ export interface ShopifyVariant {
   option3: string | null;
   barcode: string | null;
   requiresShipping: boolean | null;
+  inventoryPolicy?: string;
+  featuredImage?: string;
 }
 
 export interface ShopifyProductSummary {
@@ -64,6 +66,19 @@ function readOptionalTrimmed(val: unknown): string | null {
     return String(val);
   }
   return null;
+}
+
+function normalizeShopifyImageUrl(raw: unknown): string | null {
+  const rawSrc =
+    typeof raw === "string"
+      ? raw
+      : raw && typeof raw === "object" && typeof (raw as { src?: unknown }).src === "string"
+        ? (raw as { src: string }).src
+        : null;
+  if (!rawSrc) return null;
+  const trimmed = rawSrc.trim();
+  if (!trimmed) return null;
+  return trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
 }
 
 /**
@@ -121,18 +136,7 @@ export function parseShopifyProductsJson(
 
     const rawImages = Array.isArray(p.images) ? p.images : [];
     const images = rawImages
-      .map((img) => {
-        const rawSrc =
-          typeof img === "string"
-            ? img
-            : img && typeof img === "object" && typeof (img as { src?: unknown }).src === "string"
-              ? (img as { src: string }).src
-              : null;
-        if (!rawSrc) return null;
-        const trimmed = rawSrc.trim();
-        if (!trimmed) return null;
-        return trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
-      })
+      .map((img) => normalizeShopifyImageUrl(img))
       .filter((src): src is string => Boolean(src));
 
     const rawVariants = Array.isArray(p.variants) ? p.variants : [];
@@ -141,6 +145,9 @@ export function parseShopifyProductsJson(
       if (!rawVariant || typeof rawVariant !== "object") continue;
       const v = rawVariant as Record<string, unknown>;
       if (typeof v.id !== "number" && typeof v.id !== "string") continue;
+
+      const inventoryPolicy = readOptionalTrimmed(v.inventory_policy);
+      const featuredImage = normalizeShopifyImageUrl(v.featured_image);
 
       variants.push({
         id: v.id,
@@ -154,6 +161,8 @@ export function parseShopifyProductsJson(
         option3: readOptionalText(v.option3),
         barcode: readOptionalTrimmed(v.barcode),
         requiresShipping: typeof v.requires_shipping === "boolean" ? v.requires_shipping : null,
+        ...(inventoryPolicy ? { inventoryPolicy } : {}),
+        ...(featuredImage ? { featuredImage } : {}),
       });
     }
 

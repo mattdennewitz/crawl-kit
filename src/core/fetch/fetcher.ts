@@ -1,3 +1,4 @@
+import type { ContextDevChangeInfo, ContextDevScrapeMetadata } from "./context-dev.js";
 import {
   type FetchTextOptions,
   type FetchTextResult,
@@ -6,7 +7,7 @@ import {
   readStreamCapped,
 } from "./ssrf.js";
 
-export type FetchTier = "http" | "zyte_http" | "zyte_browser" | "cf_browser";
+export type FetchTier = "http" | "zyte_http" | "zyte_browser" | "cf_browser" | "context_dev";
 
 export type ZyteNetworkCaptureFilter = {
   filterType: "url" | "resourceType";
@@ -58,6 +59,9 @@ export interface FetchResponse extends FetchTextResult {
   tierUsed: FetchTier;
   capturedJsonResponses?: CapturedJsonResponse[];
   extractedProduct?: ZyteExtractedProduct | null;
+  markdown?: string;
+  contextChanges?: ContextDevChangeInfo | null;
+  contextMetadata?: ContextDevScrapeMetadata | null;
 }
 
 export interface Fetcher {
@@ -175,7 +179,13 @@ function getZyteHeader(
 
 const MAX_CAPTURED_JSON_BYTES = 256 * 1024;
 const MAX_CAPTURED_JSON_COUNT = 20;
-const EXCLUDED_ZYTE_REQUEST_HEADERS = new Set(["host", "content-length", "connection"]);
+const EXCLUDED_ZYTE_REQUEST_HEADERS = new Set([
+  "host",
+  "content-length",
+  "connection",
+  "if-none-match",
+  "if-modified-since",
+]);
 const DEFAULT_ZYTE_NETWORK_CAPTURE_FILTERS: ZyteNetworkCaptureFilter[] = [
   { filterType: "resourceType", value: "xhr", httpResponseBody: true },
   { filterType: "resourceType", value: "fetch", httpResponseBody: true },
@@ -422,14 +432,50 @@ export function createZyteFetcher(config: ZyteFetcherConfig): Fetcher {
   };
 }
 
+const SHOPIFY_PASSWORD_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?password\/?$/i;
+
+function isShopifyPasswordLockout(res: FetchResponse, sample: string): boolean {
+  if (/name=["']form_type["'][^>]*value=["']storefront_password["']/i.test(sample)) {
+    return true;
+  }
+  if (/value=["']storefront_password["'][^>]*name=["']form_type["']/i.test(sample)) {
+    return true;
+  }
+
+  let pathname = "";
+  let hostname = "";
+  try {
+    const parsed = new URL(res.finalUrl);
+    pathname = parsed.pathname;
+    hostname = parsed.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+
+  if (!SHOPIFY_PASSWORD_PATH_RE.test(pathname)) {
+    return false;
+  }
+
+  return (
+    hostname.endsWith(".myshopify.com") ||
+    /cdn\.shopify\.com|shopify\.theme|shopify-section|shopify-features|storefront_password/i.test(
+      sample
+    ) ||
+    /<form\b[^>]*action=["'][^"']*\/password["']/i.test(sample)
+  );
+}
+
 /**
- * Returns true when an HTTP response indicates a bot block, rate limit, or Cloudflare challenge.
+ * Returns true when an HTTP response indicates a bot block, rate limit, storefront lockout,
+ * or WAF/anti-bot challenge (Cloudflare, Shopify `/password`, Akamai, DataDome, Sucuri, PerimeterX).
  */
 export function isChallengeOrBlockedResponse(res: FetchResponse): boolean {
   if (res.status === 403 || res.status === 429 || res.status === 503) {
     return true;
   }
   const sample = res.body.slice(0, 16_000);
+
+  // Cloudflare challenges & blocks
   if (
     sample.includes("_cf_chl_opt") ||
     sample.includes("/cdn-cgi/challenge-platform/") ||
@@ -445,6 +491,54 @@ export function isChallengeOrBlockedResponse(res: FetchResponse): boolean {
   ) {
     return true;
   }
+
+  // Shopify storefront password lockout
+  if (isShopifyPasswordLockout(res, sample)) {
+    return true;
+  }
+
+  // Akamai Bot Manager / EdgeSuite access denied
+  if (
+    sample.includes("/_sec/cp_challenge/") ||
+    (/<title>\s*Access Denied\s*<\/title>/i.test(sample) &&
+      (/Reference(?:&#32;|\s)+#[0-9a-f.]+/i.test(sample) ||
+        (/You don't have permission to access/i.test(sample) &&
+          /(?:edgesuite\.net|akamai)/i.test(sample))))
+  ) {
+    return true;
+  }
+
+  // DataDome interstitial / captcha challenge
+  if (
+    sample.includes("captcha-delivery.com") ||
+    (/\bdatadome\b/i.test(sample) &&
+      /(?:access\s+blocked|please\s+enable\s+js|interstitial|captcha)/i.test(sample))
+  ) {
+    return true;
+  }
+
+  // Sucuri CloudProxy / Website Firewall
+  if (
+    sample.includes("cloudproxy@sucuri.net") ||
+    /Sucuri WebSite Firewall\s*[-–—]\s*Access Denied|Access Denied\s*[-–—]\s*Sucuri Website Firewall/i.test(
+      sample
+    ) ||
+    /<title>[^<]*Sucuri WebSite Firewall[^<]*<\/title>/i.test(sample)
+  ) {
+    return true;
+  }
+
+  // PerimeterX / HUMAN Security
+  if (
+    sample.includes("captcha.px-cdn.net") ||
+    sample.includes("captcha.px-cloud.net") ||
+    /\b(?:id|class)=["'][^"']*px-captcha[^"']*["']/i.test(sample) ||
+    (/<title>\s*Access to this page has been denied\.?\s*<\/title>/i.test(sample) &&
+      /(?:perimeterx|_px|px-captcha|human\s*security|press\s*(?:&amp;|&|and)\s*hold)/i.test(sample))
+  ) {
+    return true;
+  }
+
   return false;
 }
 

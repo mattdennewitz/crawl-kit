@@ -5,7 +5,7 @@ import {
   parseHtmlDocument,
   parseReadableHtml,
 } from "./dom.js";
-import { decodeHtmlText } from "./entities.js";
+import { decodeHtmlEntities, decodeHtmlText } from "./entities.js";
 
 export interface ExtractedDocument<TLink = never> {
   title: string;
@@ -470,6 +470,108 @@ export function htmlToMarkdown(
     .replace(/(?:\u034f|\u00ad|\u200b|\u200c|\u200d|\ufeff)+/g, "")
     .replace(/\n{3,}/g, "\n\n")
     .replace(/[ \t]+\n/g, "\n")
+    .trim();
+}
+
+const DEFAULT_CLEAN_DOM_SKIP_TAGS = new Set([
+  "script",
+  "style",
+  "noscript",
+  "iframe",
+  "head",
+  "svg",
+  "template",
+]);
+
+const CLEAN_DOM_BLOCK_TAGS = new Set([
+  "p",
+  "div",
+  "br",
+  "tr",
+  "td",
+  "th",
+  "li",
+  "h1",
+  "h2",
+  "h3",
+  "h4",
+  "h5",
+  "h6",
+  "section",
+  "article",
+  "table",
+  "header",
+  "footer",
+  "main",
+  "nav",
+  "aside",
+  "blockquote",
+  "pre",
+  "dt",
+  "dd",
+  "caption",
+  "figcaption",
+]);
+
+function collectCleanDomTextNodes(
+  node: DomNode,
+  parts: string[],
+  skipTags: ReadonlySet<string>
+): void {
+  if (node.nodeType === 3) {
+    const txt = (node.textContent ?? "").replace(/\s+/g, " ");
+    if (txt) {
+      parts.push(txt);
+    }
+    return;
+  }
+  if (node.nodeType !== 1) return;
+
+  const el = node as DomElement;
+  const tag = el.tagName.toLowerCase();
+  if (skipTags.has(tag)) return;
+
+  const isBlock = CLEAN_DOM_BLOCK_TAGS.has(tag);
+  if (isBlock) parts.push("\n");
+  for (const child of Array.from(el.childNodes)) {
+    collectCleanDomTextNodes(child, parts, skipTags);
+  }
+  if (isBlock) parts.push("\n");
+}
+
+export interface ExtractCleanDomTextOptions {
+  /** Override the tag names whose subtrees are skipped (defaults to script, style, noscript, iframe, head, svg, template). */
+  skipTags?: readonly string[];
+}
+
+/**
+ * Extracts clean, line-structured full-body text directly from a parsed DOM tree,
+ * preserving block and table-cell boundaries while skipping non-visible tags.
+ * Useful as a fallback for legacy table-based pages where Readability drops content.
+ */
+export function extractCleanDomText(
+  htmlOrDoc: string | DomDocument,
+  options: ExtractCleanDomTextOptions = {}
+): string {
+  if (typeof htmlOrDoc === "string" && !htmlOrDoc.trim()) {
+    return "";
+  }
+  const doc = typeof htmlOrDoc === "string" ? parseHtmlDocument(htmlOrDoc) : htmlOrDoc;
+  const skipTags = options.skipTags
+    ? new Set(options.skipTags.map((t) => t.toLowerCase()))
+    : DEFAULT_CLEAN_DOM_SKIP_TAGS;
+
+  const parts: string[] = [];
+  for (const child of Array.from(doc.childNodes ?? [])) {
+    collectCleanDomTextNodes(child, parts, skipTags);
+  }
+
+  return decodeHtmlEntities(parts.join(""))
+    .replace(/\u00a0/g, " ")
+    .replace(/\r/g, "")
+    .replace(/[ \t]+/g, " ")
+    .replace(/[ \t]*\n[ \t]*/g, "\n")
+    .replace(/\n{2,}/g, "\n")
     .trim();
 }
 

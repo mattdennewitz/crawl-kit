@@ -33,7 +33,7 @@ DOM parsing uses `#linkedom` conditional imports in `package.json#imports`, reso
 
 Before spending browser credits or parsing empty HTML, you can test whether a URL answers plain HTTP, triggers a firewall/challenge interstitial, or returns a client-rendered Single-Page Application (SPA) shell.
 
-`isChallengeOrBlockedResponse` checks for `403`, `429`, and `503` status codes and common Cloudflare challenge markers (`_cf_chl_opt`, `/cdn-cgi/challenge-platform/`, `"Attention Required! | Cloudflare"`, and `"Just a moment..."` challenge pages). `isLikelySpaShell` flags pages with fewer than 40 words of body text that also contain SPA root/hydration markers (`#root`, `#app`, `#__next`, `#__nuxt`, `<script type="module">`, `__NEXT_DATA__`, `__NUXT__`, or `window.__INITIAL_STATE__`).
+`isChallengeOrBlockedResponse` checks for `403`, `429`, and `503` status codes, Cloudflare challenge markers (`_cf_chl_opt`, `/cdn-cgi/challenge-platform/`, `"Attention Required! | Cloudflare"`, and `"Just a moment..."` challenge pages), Shopify `/password` storefront lockouts, and Akamai, DataDome, Sucuri, and PerimeterX block markers. `isLikelySpaShell` flags pages with fewer than 40 words of body text that also contain SPA root/hydration markers (`#root`, `#app`, `#__next`, `#__nuxt`, `<script type="module">`, `__NEXT_DATA__`, `__NUXT__`, or `window.__INITIAL_STATE__`).
 
 ```ts
 import {
@@ -98,7 +98,7 @@ console.log({
 
 ### 2. Probing for feeds and sitemaps
 
-Site discovery normally starts with `probeHomepage`. It fetches the landing page and `robots.txt` (unless `fetchRobots: false`), fingerprints the platform (`shopify`, `woocommerce`, `wordpress`, `substack`, `ghost`, `nextjs`, etc.), collects `<link rel="alternate">` feeds, and extracts `Sitemap:` URLs and wildcard `Crawl-delay:` values from `robots.txt`.
+Site discovery normally starts with `probeHomepage`. It fetches the landing page and `robots.txt` (unless `fetchRobots: false`), fingerprints the platform (`shopify`, `woocommerce`, `bigcommerce`, `magento`, `shopware`, `wix`, `wordpress`, `substack`, `ghost`, `nextjs`, etc.), collects `<link rel="alternate">` feeds, and extracts `Sitemap:` URLs and wildcard `Crawl-delay:` values from `robots.txt`.
 
 From there, `probeFeeds` tests seed URLs, discovered feeds, and common feed paths (`/feed`, `/rss.xml`, `/atom.xml`, etc.), and `probeSitemaps` checks `robots.txt` sitemaps and common paths including `.xml.gz` (up to 4 MiB):
 
@@ -180,6 +180,7 @@ Many independent stores expose public JSON product endpoints that are faster, cl
 import {
   createHttpFetcher,
   parseShopifyProductsJson,
+  parseWooCommerceProductsJson,
   probeHomepage,
   probeStoreApis,
 } from "@mattdennewitz/crawl-kit/core";
@@ -215,9 +216,18 @@ if (store.apiType === "shopify_json" && store.endpointUrl) {
       })),
     });
   }
-} else if (store.apiType === "woocommerce_store_api") {
+} else if (store.apiType === "woocommerce_store_api" && store.endpointUrl) {
   console.log("WooCommerce Store API:", store.endpointUrl);
-  console.log("Sample product URLs:", store.sampleProductUrls);
+  console.log("Sample products:", store.sampleWooCommerceProducts?.length ?? 0);
+
+  // Paginate /wp-json/wc/store/v1/products and normalize minor-unit prices + stock flags
+  const wooRes = await fetcher.fetch({
+    url: `${store.endpointUrl}?per_page=100&page=1`,
+    headers: { Accept: "application/json" },
+    maxBytes: 4 * 1024 * 1024,
+  });
+  const wooProducts = parseWooCommerceProductsJson(wooRes.body, home.finalUrl);
+  console.log(wooProducts.map((p) => ({ name: p.name, price: p.price, inStock: p.isInStock })));
 }
 ```
 
@@ -273,7 +283,7 @@ const candidatePostUrls = extractLinksFromIndex(indexRes.body, indexRes.finalUrl
 console.log(candidatePostUrls);
 ```
 
-For lower-level text extraction or LLM workflows, `@mattdennewitz/crawl-kit/core` also exports `htmlToMarkdown`, `stripHtmlToText` (linear-time O(N) tag stripping), and `splitMarkdownForExtraction` (splits long Markdown documents along heading/paragraph boundaries).
+For lower-level text extraction or LLM workflows, `@mattdennewitz/crawl-kit/core` also exports `htmlToMarkdown`, `stripHtmlToText` (linear-time O(N) tag stripping), `extractCleanDomText` (block/table-aware DOM text fallback for legacy table-based pages where Readability drops content), and `splitMarkdownForExtraction` (splits long Markdown documents along heading/paragraph boundaries).
 
 ---
 
@@ -548,14 +558,14 @@ console.log(search.results);
 ## Summary of Capabilities
 
 ### `@mattdennewitz/crawl-kit/core`
-- **SSRF-safe HTTP fetching (`fetchTextCapped`, `assertSafeUrl`, `readStreamCapped`)**: Enforces `http:`/`https:`, rejects private/loopback/CGNAT/link-local/metadata IPs and embedded credentials, checks every manual redirect hop, strips `Authorization`/`Cookie` on cross-origin redirects, caps response bytes while streaming, and decompresses `.gz` payloads safely.
-- **Tiered fetchers (`createHttpFetcher`, `createZyteFetcher`, `createEscalatingFetcher`, `isChallengeOrBlockedResponse`)**: Uniform `Fetcher` interface with automatic escalation and budget/policy hooks.
-- **Discovery probes (`probeHomepage`, `probeFeeds`, `probeSitemaps`, `probeStoreApis`, `probePageData`)**: Platform fingerprinting, `robots.txt` parsing, RSS/Atom/JSON Feed detection, XML/gzip sitemap inspection, Shopify/WooCommerce JSON probing, and static-vs-browser strategy selection.
-- **Parsers & extraction (`extractStructuredData`, `findStructuredItemsByTypes`, `extractJsonLdNodes`, `extractMicrodataItems`, `extractMetaTags`, `parseFeed`, `parseSitemapXml`, `parseRobotsTxt`, `parseShopifyProductsJson`, `extractDocumentFromHtml`, `htmlToMarkdown`, `stripHtmlToText`, `extractLinksFromIndex`, `canonicalizeUrl`, `chunkMarkdownForEmbedding`, `splitMarkdownForExtraction`, `fetchSubstackArchivePage`, `fetchSubstackPost`, `fetchSubstackPostByUrl`)**.
+- **SSRF-safe HTTP fetching & conditional GETs (`fetchTextCapped`, `assertSafeUrl`, `readStreamCapped`, `sanitizeHttpValidatorHeader`, `sanitizeEtagHeader`, `sanitizeLastModifiedHeader`, `isValidatorWithinMaxAge`, `buildConditionalRequestHeaders`, `stripConditionalRequestHeaders`, `isSameConditionalResourceUrl`)**: Enforces `http:`/`https:`, rejects private/loopback/CGNAT/link-local/metadata IPs and embedded credentials, checks every manual redirect hop, strips `Authorization`/`Cookie` on cross-origin redirects, caps response bytes while streaming, decompresses `.gz` payloads safely, and validates ETag/Last-Modified conditional requests.
+- **Tiered fetchers & budget guards (`createHttpFetcher`, `createZyteFetcher`, `createContextDevFetcher`, `hydrateHtmlWithContextMetadata`, `createEscalatingFetcher`, `wrapWithDailyBudget`, `DailyBudgetExhaustedError`, `isChallengeOrBlockedResponse`)**: Uniform `Fetcher` interface across static HTTP, Context.dev `/v1/web/scrape`, Zyte Extract API, and Cloudflare Browser Rendering with automatic escalation, isolate-level batched daily credit reservation with in-flight coalescing and error refunds, and WAF/challenge/lockout detection.
+- **Discovery probes (`probeHomepage`, `probeFeeds`, `probeSitemaps`, `probeStoreApis`, `probePageData`, `detectPlatformFromHtml`, `COMMON_SITEMAP_PATHS`)**: Platform fingerprinting (Shopify, WooCommerce, BigCommerce, Magento, Shopware, Wix, Squarespace, Big Cartel, Bandcamp, Substack, Ghost, WordPress, Beehiiv, Buttondown, Next.js, Nuxt), `robots.txt` parsing, RSS/Atom/JSON Feed detection, XML/gzip sitemap inspection, Shopify/WooCommerce JSON probing, and static-vs-browser strategy selection.
+- **Parsers, URL & extraction utilities (`extractStructuredData`, `findStructuredItemsByTypes`, `extractJsonLdNodes`, `extractMicrodataItems`, `extractMetaTags`, `extractHreflangAlternates`, `pickPreferredLocaleUrl`, `parseFeed`, `parseSitemapXml`, `parseRobotsTxt`, `parseShopifyProductsJson`, `parseWooCommerceProductsJson`, `extractDocumentFromHtml`, `extractCleanDomText`, `htmlToMarkdown`, `stripHtmlToText`, `extractLinksFromIndex`, `canonicalizeUrl`, `resolveAbsoluteHttpUrl`, `isSameRegistrableDomain`, `isNonHtmlAssetUrl`, `isNonProductChildSitemapUrl`, `chunkMarkdownForEmbedding`, `splitMarkdownForExtraction`, `fetchSubstackArchivePage`, `fetchSubstackPost`, `fetchSubstackPostByUrl`)**.
 - **Policy & search (`extractSiteIdentity`, `detectSubstackSlug`, `computeAdaptivePollInterval`, `computeFailureBackoff`, `searchContextDev`)**.
 
 ### `@mattdennewitz/crawl-kit/cf`
-- **D1 crawl operations**: `CRAWL_OPS_SCHEMA_SQL`, `waitForDomainPoliteness`, `hashUrl`, `filterSeenUrlHashes`, `filterUnseenOrChangedUrls`, `markUrlSeen`, `markUrlsSeenBatch`, `isUrlSeen`, `upsertSeenUrlsBatch`, `pruneOldSeenUrls`, `consumeDailyBudget`, `consumeDailyBudgetBatch`, `refundDailyBudget`, `refundDailyBudgetBatch`, `getDailyBudgetUsage`.
+- **D1 crawl operations**: `CRAWL_OPS_SCHEMA_SQL`, `waitForDomainPoliteness`, `hashUrl`, `filterSeenUrlHashes`, `filterUnseenOrChangedUrls`, `markUrlSeen`, `markUrlsSeenBatch`, `isUrlSeen`, `upsertSeenUrlsBatch`, `pruneOldSeenUrls`, `consumeDailyBudget`, `consumeDailyBudgetBatch`, `refundDailyBudget`, `refundDailyBudgetBatch`, `getDailyBudgetUsage`, `createD1DailyBudgetStore`.
 - **R2, Queues, and Browser Rendering**: `gzipString`, `gunzipToString`, `putGzippedText`, `getGzippedText`, `sendQueueBatch`, `createCfBrowserFetcher`.
 
 ---
