@@ -1,3 +1,4 @@
+import { decodeResponseBytes } from "./charset.js";
 import type { ContextDevChangeInfo, ContextDevScrapeMetadata } from "./context-dev.js";
 import {
   type FetchTextOptions,
@@ -6,6 +7,14 @@ import {
   fetchTextCapped,
   readStreamCapped,
 } from "./ssrf.js";
+import {
+  classifyBlockResponse,
+  extractCapturedResponseHeaders,
+  isChallengeOrBlockedResponse,
+  isStorefrontLockoutResponse,
+} from "./waf.js";
+
+export { classifyBlockResponse, isChallengeOrBlockedResponse, isStorefrontLockoutResponse };
 
 export type FetchTier = "http" | "zyte_http" | "zyte_browser" | "cf_browser" | "context_dev";
 
@@ -179,6 +188,8 @@ function getZyteHeader(
 
 const MAX_CAPTURED_JSON_BYTES = 256 * 1024;
 const MAX_CAPTURED_JSON_COUNT = 20;
+const TEXT_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
 const EXCLUDED_ZYTE_REQUEST_HEADERS = new Set([
   "host",
   "content-length",
@@ -208,7 +219,6 @@ function extractCapturedJsonResponses(
 ): CapturedJsonResponse[] {
   if (!entries || entries.length === 0) return [];
   const results: CapturedJsonResponse[] = [];
-  const textEncoder = new TextEncoder();
 
   for (const entry of entries) {
     if (results.length >= MAX_CAPTURED_JSON_COUNT) break;
@@ -226,7 +236,7 @@ function extractCapturedJsonResponses(
 
     let decoded: string;
     if (isPlaintextJson) {
-      if (textEncoder.encode(rawBody).byteLength > MAX_CAPTURED_JSON_BYTES) {
+      if (TEXT_ENCODER.encode(rawBody).byteLength > MAX_CAPTURED_JSON_BYTES) {
         continue;
       }
       decoded = rawBody;
@@ -238,7 +248,7 @@ function extractCapturedJsonResponses(
       try {
         const bytes = decodeBase64Bytes(compactB64);
         if (bytes.byteLength > MAX_CAPTURED_JSON_BYTES) continue;
-        decoded = new TextDecoder("utf-8").decode(bytes);
+        decoded = UTF8_DECODER.decode(bytes);
       } catch {
         continue;
       }
@@ -357,12 +367,13 @@ export function createZyteFetcher(config: ZyteFetcherConfig): Fetcher {
         const contentType =
           getZyteHeader(data.httpResponseHeaders, "content-type") ??
           (useBrowser ? "text/html; charset=utf-8" : "");
+        const responseHeaders = extractCapturedResponseHeaders(data.httpResponseHeaders);
 
         let body = "";
         if (typeof data.browserHtml === "string") {
           if (
             maxBytes !== undefined &&
-            new TextEncoder().encode(data.browserHtml).byteLength > maxBytes
+            TEXT_ENCODER.encode(data.browserHtml).byteLength > maxBytes
           ) {
             throw new Error(`Response body exceeded ${maxBytes} bytes cap`);
           }
@@ -397,6 +408,13 @@ export function createZyteFetcher(config: ZyteFetcherConfig): Fetcher {
             bytes[0] === 0x1f &&
             bytes[1] === 0x8b;
 
+          const isDeflate =
+            !isGzip &&
+            contentEncoding.includes("deflate") &&
+            bytes.byteLength >= 2 &&
+            ((bytes[0] as number) & 0x0f) === 0x08 &&
+            (((bytes[0] as number) << 8) | (bytes[1] as number)) % 31 === 0;
+
           const decodedBytes = isGzip
             ? await readStreamCapped(
                 new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip")),
@@ -404,9 +422,16 @@ export function createZyteFetcher(config: ZyteFetcherConfig): Fetcher {
                 controller.signal,
                 timeoutMs
               )
-            : bytes;
+            : isDeflate
+              ? await readStreamCapped(
+                  new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate")),
+                  maxBytes ?? 16 * 1024 * 1024,
+                  controller.signal,
+                  timeoutMs
+                )
+              : bytes;
 
-          body = new TextDecoder("utf-8").decode(decodedBytes);
+          body = decodeResponseBytes(decodedBytes, contentType);
         }
 
         const capturedJsonResponses = request.captureJsonResponses
@@ -423,6 +448,7 @@ export function createZyteFetcher(config: ZyteFetcherConfig): Fetcher {
           notModified: status === 304,
           tierUsed,
           capturedJsonResponses,
+          ...(responseHeaders ? { responseHeaders } : {}),
           ...(request.extractProduct ? { extractedProduct: data.product ?? null } : {}),
         };
       } finally {
@@ -432,119 +458,76 @@ export function createZyteFetcher(config: ZyteFetcherConfig): Fetcher {
   };
 }
 
-const SHOPIFY_PASSWORD_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?password\/?$/i;
+export interface EscalationHintStore {
+  getPreferredTierIndex(hostname: string): number | null | Promise<number | null>;
+  setPreferredTierIndex(hostname: string, tierIndex: number, ttlMs: number): void | Promise<void>;
+}
 
-function isShopifyPasswordLockout(res: FetchResponse, sample: string): boolean {
-  if (/name=["']form_type["'][^>]*value=["']storefront_password["']/i.test(sample)) {
-    return true;
-  }
-  if (/value=["']storefront_password["'][^>]*name=["']form_type["']/i.test(sample)) {
-    return true;
-  }
-
-  let pathname = "";
-  let hostname = "";
-  try {
-    const parsed = new URL(res.finalUrl);
-    pathname = parsed.pathname;
-    hostname = parsed.hostname.toLowerCase();
-  } catch {
-    return false;
-  }
-
-  if (!SHOPIFY_PASSWORD_PATH_RE.test(pathname)) {
-    return false;
-  }
-
-  return (
-    hostname.endsWith(".myshopify.com") ||
-    /cdn\.shopify\.com|shopify\.theme|shopify-section|shopify-features|storefront_password/i.test(
-      sample
-    ) ||
-    /<form\b[^>]*action=["'][^"']*\/password["']/i.test(sample)
-  );
+export interface MemoryEscalationHintStoreOptions {
+  maxEntries?: number;
+  now?: () => number;
 }
 
 /**
- * Returns true when an HTTP response indicates a bot block, rate limit, storefront lockout,
- * or WAF/anti-bot challenge (Cloudflare, Shopify `/password`, Akamai, DataDome, Sucuri, PerimeterX).
+ * Bounded in-memory LRU + TTL store remembering which fetcher tier succeeded
+ * after a block on a given hostname so subsequent requests can skip blocked tiers.
  */
-export function isChallengeOrBlockedResponse(res: FetchResponse): boolean {
-  if (res.status === 403 || res.status === 429 || res.status === 503) {
-    return true;
-  }
-  const sample = res.body.slice(0, 16_000);
+export function createMemoryEscalationHintStore(
+  options: MemoryEscalationHintStoreOptions = {}
+): EscalationHintStore {
+  const maxEntries =
+    options.maxEntries !== undefined && Number.isFinite(options.maxEntries)
+      ? Math.max(1, Math.floor(options.maxEntries))
+      : 1000;
+  const now = options.now ?? Date.now;
+  const entries = new Map<string, { tierIndex: number; expiresAtMs: number }>();
 
-  // Cloudflare challenges & blocks
-  if (
-    sample.includes("_cf_chl_opt") ||
-    sample.includes("/cdn-cgi/challenge-platform/") ||
-    sample.includes("Attention Required! | Cloudflare")
-  ) {
-    return true;
-  }
-  if (
-    /<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(sample) &&
-    /(?:cloudflare|challenge-platform|cf-browser-verification|Enable JavaScript and cookies|Checking your browser|Verify you are human)/i.test(
-      sample
-    )
-  ) {
-    return true;
-  }
+  const normalizeHost = (raw: string): string => raw.trim().toLowerCase().replace(/\.+$/, "");
 
-  // Shopify storefront password lockout
-  if (isShopifyPasswordLockout(res, sample)) {
-    return true;
-  }
-
-  // Akamai Bot Manager / EdgeSuite access denied
-  if (
-    sample.includes("/_sec/cp_challenge/") ||
-    (/<title>\s*Access Denied\s*<\/title>/i.test(sample) &&
-      (/Reference(?:&#32;|\s)+#[0-9a-f.]+/i.test(sample) ||
-        (/You don't have permission to access/i.test(sample) &&
-          /(?:edgesuite\.net|akamai)/i.test(sample))))
-  ) {
-    return true;
-  }
-
-  // DataDome interstitial / captcha challenge
-  if (
-    sample.includes("captcha-delivery.com") ||
-    (/\bdatadome\b/i.test(sample) &&
-      /(?:access\s+blocked|please\s+enable\s+js|interstitial|captcha)/i.test(sample))
-  ) {
-    return true;
-  }
-
-  // Sucuri CloudProxy / Website Firewall
-  if (
-    sample.includes("cloudproxy@sucuri.net") ||
-    /Sucuri WebSite Firewall\s*[-–—]\s*Access Denied|Access Denied\s*[-–—]\s*Sucuri Website Firewall/i.test(
-      sample
-    ) ||
-    /<title>[^<]*Sucuri WebSite Firewall[^<]*<\/title>/i.test(sample)
-  ) {
-    return true;
-  }
-
-  // PerimeterX / HUMAN Security
-  if (
-    sample.includes("captcha.px-cdn.net") ||
-    sample.includes("captcha.px-cloud.net") ||
-    /\b(?:id|class)=["'][^"']*px-captcha[^"']*["']/i.test(sample) ||
-    (/<title>\s*Access to this page has been denied\.?\s*<\/title>/i.test(sample) &&
-      /(?:perimeterx|_px|px-captcha|human\s*security|press\s*(?:&amp;|&|and)\s*hold)/i.test(sample))
-  ) {
-    return true;
-  }
-
-  return false;
+  return {
+    getPreferredTierIndex(hostname: string): number | null {
+      const key = normalizeHost(hostname);
+      if (!key) return null;
+      const entry = entries.get(key);
+      if (!entry) return null;
+      if (now() >= entry.expiresAtMs) {
+        entries.delete(key);
+        return null;
+      }
+      // Refresh LRU position
+      entries.delete(key);
+      entries.set(key, entry);
+      return entry.tierIndex;
+    },
+    setPreferredTierIndex(hostname: string, tierIndex: number, ttlMs: number): void {
+      const key = normalizeHost(hostname);
+      if (!key || !Number.isInteger(tierIndex) || tierIndex < 0) return;
+      if (!Number.isFinite(ttlMs) || ttlMs <= 0) {
+        entries.delete(key);
+        return;
+      }
+      if (entries.has(key)) {
+        entries.delete(key);
+      } else if (entries.size >= maxEntries) {
+        const oldestKey = entries.keys().next().value;
+        if (oldestKey !== undefined) {
+          entries.delete(oldestKey);
+        }
+      }
+      entries.set(key, { tierIndex, expiresAtMs: now() + ttlMs });
+    },
+  };
 }
 
 export interface EscalatingFetcherOptions {
   shouldEscalate?: (res: FetchResponse) => boolean;
   shouldEscalateOnError?: (err: unknown) => boolean;
+  /** When false (default true), HTTP 429 / rate-limit responses do not escalate to paid tiers. */
+  escalateOnRateLimit?: boolean;
+  /** Optional per-hostname store remembering escalated tiers across requests. */
+  escalationHintStore?: EscalationHintStore;
+  /** TTL for sticky escalation hints in milliseconds (default 10 minutes). */
+  escalationHintTtlMs?: number;
   canEscalate?: (tierIndex: number, url: string) => boolean | Promise<boolean>;
   onEscalate?: (info: {
     fromTier?: FetchTier;
@@ -557,6 +540,16 @@ export interface EscalatingFetcherOptions {
     url: string;
     error: unknown;
   }) => void | Promise<void>;
+}
+
+const DEFAULT_ESCALATION_HINT_TTL_MS = 10 * 60_000;
+
+function extractHostnameSafe(rawUrl: string): string | null {
+  try {
+    return new URL(rawUrl).hostname.toLowerCase().replace(/\.+$/, "") || null;
+  } catch {
+    return null;
+  }
 }
 
 function defaultShouldEscalateOnError(err: unknown): boolean {
@@ -582,7 +575,23 @@ export function createEscalatingFetcher(
   if (tiers.length === 0) {
     throw new Error("createEscalatingFetcher requires at least one Fetcher");
   }
-  const shouldEscalate = options.shouldEscalate ?? isChallengeOrBlockedResponse;
+  const escalateOnRateLimit = options.escalateOnRateLimit ?? true;
+  const escalationHintTtlMs =
+    options.escalationHintTtlMs !== undefined && Number.isFinite(options.escalationHintTtlMs)
+      ? Math.max(0, options.escalationHintTtlMs)
+      : DEFAULT_ESCALATION_HINT_TTL_MS;
+  const customShouldEscalate = options.shouldEscalate;
+  const evaluateShouldEscalate = (res: FetchResponse, requestedUrl: string): boolean => {
+    if (customShouldEscalate) {
+      return customShouldEscalate(res);
+    }
+    const classification = classifyBlockResponse(res, { requestedUrl });
+    return (
+      classification.blocked &&
+      classification.escalatable &&
+      (escalateOnRateLimit || classification.category !== "rate_limit")
+    );
+  };
   const shouldEscalateOnError = options.shouldEscalateOnError ?? defaultShouldEscalateOnError;
 
   const aggregatedTiers = Array.from(new Set(tiers.flatMap((t) => t.supportedTiers ?? [])));
@@ -653,14 +662,48 @@ export function createEscalatingFetcher(
         throw new Error("No eligible fetcher tiers available");
       }
 
-      for (let pos = 0; pos < eligibleIndices.length; pos++) {
+      const hostname = extractHostnameSafe(request.url);
+      let startPos = 0;
+      let preApprovedFirstTier = false;
+      const deniedTierIndices = new Set<number>();
+
+      if (options.escalationHintStore && !requestedTier && hostname && eligibleIndices.length > 1) {
+        const hintIndex = await options.escalationHintStore.getPreferredTierIndex(hostname);
+        if (
+          hintIndex !== null &&
+          Number.isInteger(hintIndex) &&
+          hintIndex > (eligibleIndices[0] as number)
+        ) {
+          const hintPos = eligibleIndices.indexOf(hintIndex);
+          if (hintPos > 0) {
+            if (options.canEscalate) {
+              const allowed = await options.canEscalate(hintIndex, request.url);
+              if (allowed) {
+                startPos = hintPos;
+                preApprovedFirstTier = true;
+              } else {
+                deniedTierIndices.add(hintIndex);
+              }
+            } else {
+              startPos = hintPos;
+            }
+          }
+        }
+      }
+
+      let escalatedFromBlock = false;
+
+      for (let pos = startPos; pos < eligibleIndices.length; pos++) {
         const tierIndex = eligibleIndices[pos] as number;
         const tier = tiers[tierIndex];
         if (!tier) continue;
 
-        if (pos === 0 && tierIndex > 0 && options.canEscalate) {
-          const allowed = await options.canEscalate(tierIndex, request.url);
+        if (pos === startPos && tierIndex > 0 && !preApprovedFirstTier && options.canEscalate) {
+          const allowed = deniedTierIndices.has(tierIndex)
+            ? false
+            : await options.canEscalate(tierIndex, request.url);
           if (!allowed) {
+            deniedTierIndices.add(tierIndex);
             throw new Error(`Escalation to tier ${tierIndex} blocked by canEscalate`);
           }
         }
@@ -669,15 +712,35 @@ export function createEscalatingFetcher(
 
         try {
           const res = await tier.fetch(request);
-          if (!shouldEscalate(res) || nextTierIndex === undefined) {
+          const shouldEsc = evaluateShouldEscalate(res, request.url);
+          if (!shouldEsc) {
+            if (
+              escalatedFromBlock &&
+              options.escalationHintStore &&
+              hostname &&
+              escalationHintTtlMs > 0
+            ) {
+              await options.escalationHintStore.setPreferredTierIndex(
+                hostname,
+                tierIndex,
+                escalationHintTtlMs
+              );
+            }
+            return res;
+          }
+          if (nextTierIndex === undefined) {
             return res;
           }
           if (options.canEscalate) {
-            const allowed = await options.canEscalate(nextTierIndex, request.url);
+            const allowed = deniedTierIndices.has(nextTierIndex)
+              ? false
+              : await options.canEscalate(nextTierIndex, request.url);
             if (!allowed) {
+              deniedTierIndices.add(nextTierIndex);
               return res;
             }
           }
+          escalatedFromBlock = true;
           if (options.onEscalate) {
             await options.onEscalate({
               fromTier: res.tierUsed,
@@ -698,8 +761,11 @@ export function createEscalatingFetcher(
             throw err;
           }
           if (options.canEscalate) {
-            const allowed = await options.canEscalate(nextTierIndex, request.url);
+            const allowed = deniedTierIndices.has(nextTierIndex)
+              ? false
+              : await options.canEscalate(nextTierIndex, request.url);
             if (!allowed) {
+              deniedTierIndices.add(nextTierIndex);
               throw err;
             }
           }

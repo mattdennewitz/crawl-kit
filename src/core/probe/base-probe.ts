@@ -146,7 +146,7 @@ export function detectPlatformFromHtml(html: string, url?: string): PlatformHint
   }
   if (
     hasGeneratorMeta(headLower, "magento") ||
-    /text\/x-magento-init|mage\/cookies|mage\/requirejs|\/static\/frontend\/|\/media\/catalog\/product\/|magento_catalog|magento_ui|varien\/js\.js/.test(
+    /text\/x-magento-init|mage\/cookies|mage\/requirejs|\/static\/frontend\/[^/"'\s]+\/[^/"'\s]+\/|\/media\/catalog\/product\/|magento_catalog|magento_ui|varien\/js\.js/.test(
       topLower
     ) ||
     /text\/x-magento-init|mage\/cookies|mage\/requirejs/.test(tailLower)
@@ -166,7 +166,6 @@ export function detectPlatformFromHtml(html: string, url?: string): PlatformHint
     return "squarespace";
   }
   if (
-    hasGeneratorMeta(headLower, "wix.com") ||
     hasGeneratorMeta(headLower, "wix") ||
     /static\.wixstatic\.com|static\.parastorage\.com|wix-thunderbolt|x-wix-/.test(topLower)
   ) {

@@ -26,6 +26,9 @@ interface CfBrowserContentJson {
   errors?: unknown[];
 }
 
+const TEXT_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
+
 /**
  * Creates a fetcher backed by Cloudflare Browser Rendering REST API (`/content`).
  */
@@ -131,7 +134,7 @@ export function createCfBrowserFetcher(config: CfBrowserFetcherConfig): Fetcher 
                 controller.signal,
                 timeoutMs
               );
-              rawParsed = JSON.parse(new TextDecoder("utf-8").decode(jsonBytes));
+              rawParsed = JSON.parse(UTF8_DECODER.decode(jsonBytes));
             } else {
               rawParsed = await res.json();
             }
@@ -158,7 +161,7 @@ export function createCfBrowserFetcher(config: CfBrowserFetcherConfig): Fetcher 
             throw new Error(`Cloudflare Browser Rendering failed: ${msg || "unknown error"}`);
           }
           body = typeof parsed.result === "string" ? parsed.result : "";
-          if (maxBytes !== undefined && new TextEncoder().encode(body).byteLength > maxBytes) {
+          if (maxBytes !== undefined && TEXT_ENCODER.encode(body).byteLength > maxBytes) {
             throw new Error(`Response body exceeded ${maxBytes} bytes cap`);
           }
           if (typeof parsed.statusCode === "number") {
@@ -188,10 +191,10 @@ export function createCfBrowserFetcher(config: CfBrowserFetcherConfig): Fetcher 
                 controller.signal,
                 timeoutMs
               );
-              body = new TextDecoder("utf-8").decode(bytes);
+              body = UTF8_DECODER.decode(bytes);
             } else {
               body = await res.text();
-              if (new TextEncoder().encode(body).byteLength > maxBytes) {
+              if (TEXT_ENCODER.encode(body).byteLength > maxBytes) {
                 throw new Error(`Response body exceeded ${maxBytes} bytes cap`);
               }
             }

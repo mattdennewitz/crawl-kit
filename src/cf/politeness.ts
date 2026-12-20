@@ -131,3 +131,70 @@ export async function waitForDomainPoliteness(
     await new Promise((resolve) => setTimeout(resolve, waitMs));
   }
 }
+
+export interface DomainBackoffOptions {
+  /** Maximum allowed backoff duration in milliseconds (default 1 hour). */
+  maxBackoffMs?: number;
+  /** Default `min_delay_ms` written when inserting a new hostname row (default 1500). */
+  defaultMinDelayMs?: number;
+  /** Optional clock override in epoch milliseconds (default `Date.now()`). */
+  nowMs?: number;
+}
+
+const DEFAULT_MAX_BACKOFF_MS = 3_600_000;
+
+/**
+ * Advances a hostname's `domain_crawl_state.last_fetched_at` forward monotonically
+ * by `backoffMs` (for example after parsing an HTTP `Retry-After` header on `429`/`503`).
+ * Never rewinds an existing later timestamp.
+ */
+export async function recordDomainBackoff(
+  d1: D1LikeDatabase,
+  targetUrl: string,
+  backoffMs: number,
+  options: DomainBackoffOptions = {}
+): Promise<void> {
+  if (!Number.isFinite(backoffMs) || backoffMs <= 0) {
+    return;
+  }
+
+  let hostname = "";
+  try {
+    hostname = new URL(targetUrl).hostname.toLowerCase().replace(/\.+$/, "");
+  } catch {
+    return;
+  }
+  if (!hostname) return;
+
+  const rawMaxBackoff = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
+  const maxBackoffMs = Number.isFinite(rawMaxBackoff)
+    ? Math.max(0, Math.floor(rawMaxBackoff))
+    : DEFAULT_MAX_BACKOFF_MS;
+  const clampedBackoffMs = Math.min(maxBackoffMs, Math.floor(backoffMs));
+  if (clampedBackoffMs <= 0) return;
+
+  const rawDefaultDelay = options.defaultMinDelayMs ?? 1500;
+  const defaultMinDelayMs = Number.isFinite(rawDefaultDelay)
+    ? Math.max(0, Math.floor(rawDefaultDelay))
+    : 1500;
+  const nowMs =
+    options.nowMs !== undefined && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const untilDate = new Date(nowMs + clampedBackoffMs);
+  if (Number.isNaN(untilDate.getTime())) {
+    return;
+  }
+  const untilIso = untilDate.toISOString();
+
+  const monotonicTsExpr =
+    "CASE WHEN julianday(domain_crawl_state.last_fetched_at) >= julianday(excluded.last_fetched_at) THEN domain_crawl_state.last_fetched_at ELSE excluded.last_fetched_at END";
+
+  await d1
+    .prepare(
+      `INSERT INTO domain_crawl_state (hostname, last_fetched_at, min_delay_ms)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(hostname) DO UPDATE SET
+         last_fetched_at = ${monotonicTsExpr}`
+    )
+    .bind(hostname, untilIso, defaultMinDelayMs)
+    .run();
+}

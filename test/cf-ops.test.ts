@@ -20,6 +20,7 @@ import {
   markUrlsSeenBatch,
   pruneOldSeenUrls,
   putGzippedText,
+  recordDomainBackoff,
   refundDailyBudget,
   refundDailyBudgetBatch,
   sendQueueBatch,
@@ -783,6 +784,51 @@ describe("Cloudflare crawl-kit ops helpers", () => {
         usedCount: 3,
         limitCount: 3,
       });
+    } finally {
+      rawDb.close();
+    }
+  });
+
+  it("recordDomainBackoff advances last_fetched_at monotonically, respects maxBackoffMs, and makes waitForDomainPoliteness wait", async () => {
+    const rawDb = new DatabaseSync(":memory:");
+    rawDb.exec(CRAWL_OPS_SCHEMA_SQL);
+    const d1 = wrapSqliteAsD1(rawDb);
+
+    try {
+      const baseNow = Date.now();
+      // Backoff clamped to maxBackoffMs (200ms)
+      await recordDomainBackoff(d1, "https://throttled.example.org./api", 60_000, {
+        maxBackoffMs: 200,
+        nowMs: baseNow,
+      });
+      const firstRow = rawDb
+        .prepare("SELECT hostname, last_fetched_at FROM domain_crawl_state WHERE hostname = ?")
+        .get("throttled.example.org") as { hostname: string; last_fetched_at: string };
+      expect(Date.parse(firstRow.last_fetched_at)).toBe(baseNow + 200);
+
+      // Shorter backoff must NOT rewind last_fetched_at
+      await recordDomainBackoff(d1, "https://throttled.example.org/api", 50, {
+        nowMs: baseNow,
+      });
+      const secondRow = rawDb
+        .prepare("SELECT last_fetched_at FROM domain_crawl_state WHERE hostname = ?")
+        .get("throttled.example.org") as { last_fetched_at: string };
+      expect(secondRow.last_fetched_at).toBe(firstRow.last_fetched_at);
+
+      // waitForDomainPoliteness respects the recorded backoff window
+      const start = Date.now();
+      await waitForDomainPoliteness(d1, "https://throttled.example.org/next", {
+        maxWaitMs: 300,
+        minDelayMs: 0,
+      });
+      expect(Date.now() - start).toBeGreaterThanOrEqual(80);
+
+      // Out-of-range Date value is safely ignored without throwing
+      await expect(
+        recordDomainBackoff(d1, "https://invalid-date.example.org/api", 1000, {
+          nowMs: 1e16,
+        })
+      ).resolves.toBeUndefined();
     } finally {
       rawDb.close();
     }

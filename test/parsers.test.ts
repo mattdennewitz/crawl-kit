@@ -350,7 +350,11 @@ describe("Robots, Sitemap, Shopify, and Document extractors", () => {
             handle: "dub-plate",
             title: "Dub Plate",
             options: [{ name: "Format" }, { name: "Color" }],
-            images: [{ src: "//cdn.shopify.com/s/files/dub.jpg" }],
+            images: [
+              { src: "//cdn.shopify.com/s/files/dub.jpg" },
+              { src: "/assets/alt.jpg" },
+              { src: "javascript:alert(1)" },
+            ],
             variants: [
               {
                 id: 501,
@@ -369,7 +373,10 @@ describe("Robots, Sitemap, Shopify, and Document extractors", () => {
     );
 
     expect(products[0]?.options).toEqual(["Format", "Color"]);
-    expect(products[0]?.images).toEqual(["https://cdn.shopify.com/s/files/dub.jpg"]);
+    expect(products[0]?.images).toEqual([
+      "https://cdn.shopify.com/s/files/dub.jpg",
+      "https://shop.example.org/assets/alt.jpg",
+    ]);
     expect(products[0]?.variants[0]).toEqual({
       id: 501,
       title: "12-inch / Black",
@@ -704,6 +711,18 @@ describe("Robots, Sitemap, Shopify, and Document extractors", () => {
     </body></html>`;
     const withRef = extractStructuredData(itemrefHtml);
     expect(withRef.microdata.Product?.[0]?.price).toBe("199.00");
+
+    // Void [itemscope] recovery replaces corrupted buckets without leaving ghost keys
+    const voidScopeHtml = `<html><body>
+      <div itemscope itemtype="https://schema.org/Product">
+        <meta itemprop="name" content="Void Scope Synth" />
+        <meta itemprop="itemCondition" itemscope itemtype="https://schema.org/OfferItemCondition" content="https://schema.org/NewCondition" />
+        <span itemprop="sku">VS-01</span>
+      </div>
+    </body></html>`;
+    const voidRecovered = extractStructuredData(voidScopeHtml);
+    expect(voidRecovered.microdata.Product?.[0]?.sku).toBe("VS-01");
+    expect(voidRecovered.microdata.OfferItemCondition).toBeUndefined();
   });
 
   it("parses WooCommerce Store API JSON and enriches Shopify variants with optional inventoryPolicy and featuredImage", () => {
@@ -761,7 +780,12 @@ describe("Robots, Sitemap, Shopify, and Document extractors", () => {
           id: 405,
           name: "Low Cent Item",
           slug: "low-cent",
-          prices: { price: "5", currency_code: "EUR", currency_minor_unit: 2 },
+          prices: { price: "5", currency_code: "EUR", currency_minor_unit: "2" },
+          images: [
+            "/wp-content/uploads/low.jpg",
+            { src: "javascript:alert(1)" },
+            { src: "https://cdn.example.org/low.jpg" },
+          ],
         },
       ],
       "https://shop.example.org/wp-json/wc/store/v1/products"
@@ -805,6 +829,10 @@ describe("Robots, Sitemap, Shopify, and Document extractors", () => {
     expect(wooProducts[1]?.isInStock).toBe(false);
     expect(wooProducts[1]?.isOnBackorder).toBe(true);
     expect(wooProducts[2]?.price).toBe("0.05");
+    expect(wooProducts[2]?.images).toEqual([
+      "https://shop.example.org/wp-content/uploads/low.jpg",
+      "https://cdn.example.org/low.jpg",
+    ]);
 
     // Enriched Shopify variants preserve inventoryPolicy and featuredImage when present
     const shopifyProducts = parseShopifyProductsJson(
@@ -872,5 +900,12 @@ describe("Robots, Sitemap, Shopify, and Document extractors", () => {
     const fromDoc = extractCleanDomText(parseHtmlDocument(legacyTableHtml));
     expect(fromDoc).toBe(text);
     expect(extractCleanDomText("   ")).toBe("");
+
+    // Separates <option> tags and strips zero-width invisible characters
+    expect(
+      extractCleanDomText(
+        "<select><option>Black\u200b</option><option>\ufeffSilver</option></select><hr>Done"
+      )
+    ).toBe("Black\nSilver\nDone");
   });
 });

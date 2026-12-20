@@ -39,7 +39,11 @@ export interface WrapWithDailyBudgetOptions {
   service: string;
   limit: number;
   store: DailyBudgetStore;
-  /** Credits reserved per backing-store call for isolate-level batching (default `10`). Set to `1` to disable local pooling. */
+  /**
+   * Credits reserved per backing-store call for isolate-level batching (default `10`).
+   * For low daily limits (e.g. `<= 20`), set `reserveChunkSize: 1` to avoid isolate-level
+   * starvation where one Worker holds unused credits while others hit `DailyBudgetExhaustedError`.
+   */
   reserveChunkSize?: number;
   /**
    * Optional scope identifier sharing the isolate-level credit pool across distinct `store`
@@ -49,13 +53,18 @@ export interface WrapWithDailyBudgetOptions {
   cacheScopeKey?: string;
   /** Optional clock returning epoch ms (defaults to `Date.now`). */
   now?: () => number;
-  /** Predicate controlling whether an error thrown by `inner.fetch` refunds the credit (default `() => true`). */
+  /**
+   * Predicate controlling whether an error thrown by `inner.fetch` refunds the credit
+   * (default `() => true`, which refunds on all errors including upstream 429/5xx where
+   * the provider may still have billed the call—override for strict spend accounting).
+   */
   shouldRefundOnError?: (error: unknown) => boolean;
 }
 
 interface PoolState {
   credits: Map<string, number>;
   inFlight: Map<string, Promise<boolean>>;
+  lastDateByScope: Map<string, string>;
 }
 
 const DEFAULT_RESERVE_CHUNK = 10;
@@ -63,6 +72,7 @@ const DEFAULT_RESERVE_CHUNK = 10;
 const scopedPoolState: PoolState = {
   credits: new Map<string, number>(),
   inFlight: new Map<string, Promise<boolean>>(),
+  lastDateByScope: new Map<string, string>(),
 };
 
 const storePoolStates = new WeakMap<DailyBudgetStore, PoolState>();
@@ -76,6 +86,7 @@ function getPoolState(store: DailyBudgetStore, cacheScopeKey?: string): PoolStat
     state = {
       credits: new Map<string, number>(),
       inFlight: new Map<string, Promise<boolean>>(),
+      lastDateByScope: new Map<string, string>(),
     };
     storePoolStates.set(store, state);
   }
@@ -87,14 +98,25 @@ function currentUtcDate(now: () => number): string {
 }
 
 function buildCacheKey(service: string, date: string, cacheScopeKey?: string): string {
-  return cacheScopeKey !== undefined ? `${cacheScopeKey}|${service}|${date}` : `${service}|${date}`;
+  return cacheScopeKey !== undefined
+    ? `${cacheScopeKey}\0${service}\0${date}`
+    : `${service}\0${date}`;
 }
 
-function evictStaleDates(credits: Map<string, number>, today: string): void {
-  const suffix = `|${today}`;
-  for (const key of credits.keys()) {
+function evictStaleDates(pool: PoolState, today: string, cacheScopeKey?: string): void {
+  const scopeId = cacheScopeKey ?? "";
+  if (pool.lastDateByScope.get(scopeId) === today) {
+    return;
+  }
+  pool.lastDateByScope.set(scopeId, today);
+  const scopePrefix = cacheScopeKey !== undefined ? `${cacheScopeKey}\0` : null;
+  const suffix = `\0${today}`;
+  for (const key of pool.credits.keys()) {
+    if (scopePrefix !== null && !key.startsWith(scopePrefix)) {
+      continue;
+    }
     if (!key.endsWith(suffix)) {
-      credits.delete(key);
+      pool.credits.delete(key);
     }
   }
 }
@@ -118,7 +140,8 @@ function refillCredits(
   today: string,
   cacheKey: string
 ): Promise<boolean> {
-  const existing = pool.inFlight.get(cacheKey);
+  const inFlightKey = `${cacheKey}\0${limit}`;
+  const existing = pool.inFlight.get(inFlightKey);
   if (existing) return existing;
 
   const task = (async () => {
@@ -143,12 +166,12 @@ function refillCredits(
 
     return false;
   })().finally(() => {
-    if (pool.inFlight.get(cacheKey) === task) {
-      pool.inFlight.delete(cacheKey);
+    if (pool.inFlight.get(inFlightKey) === task) {
+      pool.inFlight.delete(inFlightKey);
     }
   });
 
-  pool.inFlight.set(cacheKey, task);
+  pool.inFlight.set(inFlightKey, task);
   return task;
 }
 
@@ -182,7 +205,7 @@ export function wrapWithDailyBudget(inner: Fetcher, options: WrapWithDailyBudget
 
     while (true) {
       const today = currentUtcDate(now);
-      evictStaleDates(pool.credits, today);
+      evictStaleDates(pool, today, cacheScopeKey);
       const cacheKey = buildCacheKey(service, today, cacheScopeKey);
       const available = pool.credits.get(cacheKey) ?? 0;
       if (available > 0) {
@@ -208,7 +231,7 @@ export function wrapWithDailyBudget(inner: Fetcher, options: WrapWithDailyBudget
   const refundCredit = async (reservedDate: string): Promise<void> => {
     const today = currentUtcDate(now);
     if (chunkSize > 1 && today === reservedDate) {
-      evictStaleDates(pool.credits, today);
+      evictStaleDates(pool, today, cacheScopeKey);
       const cacheKey = buildCacheKey(service, today, cacheScopeKey);
       pool.credits.set(cacheKey, (pool.credits.get(cacheKey) ?? 0) + 1);
       return;

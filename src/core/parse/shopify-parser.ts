@@ -1,4 +1,5 @@
 import { decodeHtmlText } from "./entities.js";
+import { resolveAbsoluteHttpUrl } from "./url.js";
 
 export interface ShopifyVariant {
   id: number | string;
@@ -68,7 +69,7 @@ function readOptionalTrimmed(val: unknown): string | null {
   return null;
 }
 
-function normalizeShopifyImageUrl(raw: unknown): string | null {
+function normalizeShopifyImageUrl(raw: unknown, origin: string): string | null {
   const rawSrc =
     typeof raw === "string"
       ? raw
@@ -78,7 +79,8 @@ function normalizeShopifyImageUrl(raw: unknown): string | null {
   if (!rawSrc) return null;
   const trimmed = rawSrc.trim();
   if (!trimmed) return null;
-  return trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+  const candidate = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+  return resolveAbsoluteHttpUrl(candidate, origin);
 }
 
 /**
@@ -136,7 +138,7 @@ export function parseShopifyProductsJson(
 
     const rawImages = Array.isArray(p.images) ? p.images : [];
     const images = rawImages
-      .map((img) => normalizeShopifyImageUrl(img))
+      .map((img) => normalizeShopifyImageUrl(img, origin))
       .filter((src): src is string => Boolean(src));
 
     const rawVariants = Array.isArray(p.variants) ? p.variants : [];
@@ -147,7 +149,7 @@ export function parseShopifyProductsJson(
       if (typeof v.id !== "number" && typeof v.id !== "string") continue;
 
       const inventoryPolicy = readOptionalTrimmed(v.inventory_policy);
-      const featuredImage = normalizeShopifyImageUrl(v.featured_image);
+      const featuredImage = normalizeShopifyImageUrl(v.featured_image, origin);
 
       variants.push({
         id: v.id,

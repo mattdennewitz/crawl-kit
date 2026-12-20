@@ -1,8 +1,5 @@
-import {
-  type FetchResponse,
-  type Fetcher,
-  isChallengeOrBlockedResponse,
-} from "../fetch/fetcher.js";
+import type { FetchResponse, Fetcher } from "../fetch/fetcher.js";
+import { classifyBlockResponse } from "../fetch/waf.js";
 import { type DomDocument, parseHtmlDocument } from "../parse/dom.js";
 import { decodeHtmlText } from "../parse/entities.js";
 import { countWords, stripHtmlToText } from "../parse/html-extract.js";
@@ -147,7 +144,7 @@ function inspectHtmlSignals(
   options: Pick<ProbePageDataOptions, "targetJsonLdTypes" | "targetMicrodataTypes">
 ) {
   const doc = parseHtmlDocument(html);
-  const structuredData = extractStructuredData(html, { doc });
+  const structuredData = extractStructuredData(html, { doc, baseUrl: pageUrl });
 
   const jsonLdCount = options.targetJsonLdTypes
     ? findStructuredItemsByTypes(structuredData, options.targetJsonLdTypes).filter(
@@ -224,12 +221,29 @@ export async function probePageData(
     staticRes = null;
   }
 
-  if (
-    staticRes &&
-    staticRes.status < 400 &&
-    staticRes.body &&
-    !isChallengeOrBlockedResponse(staticRes)
-  ) {
+  const staticBlock = staticRes
+    ? classifyBlockResponse(staticRes, { requestedUrl: sampleUrl })
+    : null;
+
+  if (staticRes && staticBlock?.blocked && !staticBlock.escalatable) {
+    return {
+      sampleUrl: staticRes.finalUrl,
+      strategy: "none",
+      tierUsed: staticRes.tierUsed,
+      staticStatus: staticRes.status,
+      requiresBrowser: false,
+      jsonLdCount: 0,
+      microdataCount: 0,
+      wordCount: 0,
+      embeddedJsonHints: [],
+      discoveredJsonApiUrls: [],
+      meta: null,
+      structuredData: null,
+      capturedJsonResponses: [],
+    };
+  }
+
+  if (staticRes && staticRes.status < 400 && staticRes.body && !staticBlock?.blocked) {
     const signals = inspectHtmlSignals(staticRes.body, staticRes.finalUrl, options);
     const staticStrategy = pickStaticStrategy(signals);
     if (staticStrategy !== "none") {
@@ -319,7 +333,11 @@ export async function probePageData(
   const capturedJsonResponses = browserRes.capturedJsonResponses ?? [];
   const discoveredJsonApiUrls = extractUsableJsonApiUrls(browserRes);
 
-  if (browserRes.status < 400 && browserRes.body && !isChallengeOrBlockedResponse(browserRes)) {
+  if (
+    browserRes.status < 400 &&
+    browserRes.body &&
+    !classifyBlockResponse(browserRes, { requestedUrl: sampleUrl }).blocked
+  ) {
     const bSignals = inspectHtmlSignals(browserRes.body, browserRes.finalUrl, options);
     let strategy: PageDataStrategy = "none";
     if (

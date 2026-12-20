@@ -1,5 +1,6 @@
 import WebAutoExtractor from "@marbec/web-auto-extractor";
 import { type DomDocument, parseHtmlDocument } from "./dom.js";
+import { findHtmlTagEnd, toAsciiLowerCase } from "./html-extract.js";
 import {
   type JsonLdNode,
   extractJsonLdNodes,
@@ -124,6 +125,42 @@ export interface ExtractStructuredDataOptions {
 
 const VOID_MICRODATA_TAGS = new Set(["meta", "link", "img", "input", "area"]);
 
+function htmlMayHaveMalformedMicrodata(html: string): boolean {
+  if (/\bitemref\b/i.test(html)) {
+    return true;
+  }
+  if (/<(?:meta|link|img|input|area)\b[^>]*\b(?:itemscope|itemtype)\b/i.test(html)) {
+    return true;
+  }
+
+  const lower = toAsciiLowerCase(html);
+  const itemtypeRe = /\bitemtype\s*=/g;
+  while (true) {
+    const match = itemtypeRe.exec(lower);
+    if (!match) break;
+    const idx = match.index;
+    const searchStart = Math.max(0, idx - 2048);
+    const lt = html.lastIndexOf("<", idx);
+    if (lt < searchStart) {
+      return true;
+    }
+    const gt = findHtmlTagEnd(html, lt + 1);
+    if (gt === -1 || gt < idx) {
+      return true;
+    }
+    const tag = lower.slice(lt, gt + 1);
+    if (!/\bitemscope\b/.test(tag)) {
+      return true;
+    }
+    const tagNameMatch = tag.match(/^<([a-z]+)/);
+    if (tagNameMatch?.[1] && VOID_MICRODATA_TAGS.has(tagNameMatch[1])) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function hasMalformedMicrodata(doc: DomDocument): boolean {
   for (const el of Array.from(doc.querySelectorAll("[itemtype]"))) {
     if (el.getAttribute("itemscope") === null) {
@@ -136,22 +173,6 @@ function hasMalformedMicrodata(doc: DomDocument): boolean {
     }
   }
   return Array.from(doc.querySelectorAll("[itemref]")).length > 0;
-}
-
-function mergeMicrodataBuckets(
-  primary: Record<string, Record<string, unknown>[]>,
-  fallback: Record<string, Record<string, unknown>[]>
-): Record<string, Record<string, unknown>[]> {
-  const merged = Object.create(null) as Record<string, Record<string, unknown>[]>;
-  for (const [key, items] of Object.entries(primary)) {
-    if (!key || FORBIDDEN_RECORD_KEYS.has(key) || !Array.isArray(items)) continue;
-    merged[key] = items;
-  }
-  for (const [key, items] of Object.entries(fallback)) {
-    if (!key || FORBIDDEN_RECORD_KEYS.has(key) || !Array.isArray(items)) continue;
-    merged[key] = items;
-  }
-  return merged;
 }
 
 /**
@@ -211,8 +232,8 @@ export function extractStructuredData(
   // causes WebAutoExtractor's SAX stack to mis-nest or drop sibling properties.
   if (!extractorThrew && /\bitemscope\b/i.test(html)) {
     const hasEmptyMicrodata = Object.keys(rawMicrodata).length === 0;
-    const mayHaveMalformedMicrodata = /\b(?:itemtype|itemref)\b/i.test(html);
-    if (hasEmptyMicrodata || mayHaveMalformedMicrodata) {
+    const mayHaveMalformed = cachedDoc !== null ? true : htmlMayHaveMalformedMicrodata(html);
+    if (hasEmptyMicrodata || mayHaveMalformed) {
       const doc = getDoc();
       const shouldRecover =
         (hasEmptyMicrodata && Array.from(doc.querySelectorAll("[itemscope]")).length > 0) ||
@@ -220,10 +241,7 @@ export function extractStructuredData(
       if (shouldRecover) {
         const fallbackItems = extractMicrodataItems(doc, options.baseUrl);
         if (fallbackItems.length > 0) {
-          const fallbackBuckets = buildFallbackMicrodataBuckets(fallbackItems);
-          rawMicrodata = hasEmptyMicrodata
-            ? fallbackBuckets
-            : mergeMicrodataBuckets(rawMicrodata, fallbackBuckets);
+          rawMicrodata = buildFallbackMicrodataBuckets(fallbackItems);
         }
       }
     }

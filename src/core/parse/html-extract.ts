@@ -144,6 +144,36 @@ function isHtmlTagStartChar(ch: string | undefined): boolean {
   );
 }
 
+function isWhitespaceAt(str: string, index: number): boolean {
+  const code = str.charCodeAt(index);
+  if (code < 128) {
+    return code === 32 || (code >= 9 && code <= 13);
+  }
+  return /\s/.test(str[index] as string);
+}
+
+function isAttrNameStopChar(str: string, index: number): boolean {
+  const code = str.charCodeAt(index);
+  if (code < 128) {
+    return (
+      code === 32 ||
+      (code >= 9 && code <= 13) ||
+      code === 61 || // '='
+      code === 47 || // '/'
+      code === 62 // '>'
+    );
+  }
+  return /\s/.test(str[index] as string);
+}
+
+function isUnquotedValueStopChar(str: string, index: number): boolean {
+  const code = str.charCodeAt(index);
+  if (code < 128) {
+    return code === 32 || (code >= 9 && code <= 13) || code === 62;
+  }
+  return /\s/.test(str[index] as string);
+}
+
 /**
  * Finds the closing `>` of an HTML tag starting at `startPos` (after `<`),
  * respecting single- and double-quoted attribute values in linear time without
@@ -163,23 +193,23 @@ export function findHtmlTagEnd(
   }
 
   while (p < len) {
-    while (p < len && (html[p] === "/" || /\s/.test(html[p] ?? ""))) {
+    while (p < len && (html.charCodeAt(p) === 47 || isWhitespaceAt(html, p))) {
       p++;
     }
     if (p >= len) break;
-    if (html[p] === ">") return p;
+    if (html.charCodeAt(p) === 62) return p;
 
     // Scan attribute name
-    while (p < len && !/[\s=/>]/.test(html[p] ?? "")) {
+    while (p < len && !isAttrNameStopChar(html, p)) {
       p++;
     }
-    while (p < len && /\s/.test(html[p] ?? "")) {
+    while (p < len && isWhitespaceAt(html, p)) {
       p++;
     }
 
-    if (html[p] === "=") {
+    if (html.charCodeAt(p) === 61) {
       p++;
-      while (p < len && /\s/.test(html[p] ?? "")) {
+      while (p < len && isWhitespaceAt(html, p)) {
         p++;
       }
       const ch = html[p];
@@ -198,7 +228,7 @@ export function findHtmlTagEnd(
         }
         p = closeQuote + 1;
       } else {
-        while (p < len && !/[\s>]/.test(html[p] ?? "")) {
+        while (p < len && !isUnquotedValueStopChar(html, p)) {
           p++;
         }
       }
@@ -218,26 +248,26 @@ export function extractHtmlTagAttribute(tag: string, targetAttrName: string): st
   let p = 0;
 
   // Skip leading `<` and tag name.
-  if (tag[p] === "<") p++;
+  if (tag.charCodeAt(p) === 60) p++;
   while (p < len && !isTagBoundaryChar(tag[p])) p++;
 
   while (p < len) {
-    while (p < len && (tag[p] === "/" || /\s/.test(tag[p] ?? ""))) p++;
-    if (p >= len || tag[p] === ">") break;
+    while (p < len && (tag.charCodeAt(p) === 47 || isWhitespaceAt(tag, p))) p++;
+    if (p >= len || tag.charCodeAt(p) === 62) break;
 
     const nameStart = p;
-    while (p < len && !/[\s=/>]/.test(tag[p] ?? "")) p++;
+    while (p < len && !isAttrNameStopChar(tag, p)) p++;
     const attrName = tag.slice(nameStart, p).toLowerCase();
     if (!attrName) {
       p++;
       continue;
     }
 
-    while (p < len && /\s/.test(tag[p] ?? "")) p++;
+    while (p < len && isWhitespaceAt(tag, p)) p++;
     let value = "";
-    if (tag[p] === "=") {
+    if (tag.charCodeAt(p) === 61) {
       p++;
-      while (p < len && /\s/.test(tag[p] ?? "")) p++;
+      while (p < len && isWhitespaceAt(tag, p)) p++;
       const quote = tag[p];
       if (quote === '"' || quote === "'") {
         p++;
@@ -252,7 +282,7 @@ export function extractHtmlTagAttribute(tag: string, targetAttrName: string): st
         }
       } else {
         const valStart = p;
-        while (p < len && !/[\s>]/.test(tag[p] ?? "")) p++;
+        while (p < len && !isUnquotedValueStopChar(tag, p)) p++;
         value = tag.slice(valStart, p);
       }
     }
@@ -487,10 +517,12 @@ const CLEAN_DOM_BLOCK_TAGS = new Set([
   "p",
   "div",
   "br",
+  "hr",
   "tr",
   "td",
   "th",
   "li",
+  "option",
   "h1",
   "h2",
   "h3",
@@ -567,6 +599,7 @@ export function extractCleanDomText(
   }
 
   return decodeHtmlEntities(parts.join(""))
+    .replace(/(?:\u034f|\u00ad|\u200b|\u200c|\u200d|\ufeff)+/g, "")
     .replace(/\u00a0/g, " ")
     .replace(/\r/g, "")
     .replace(/[ \t]+/g, " ")

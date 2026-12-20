@@ -42,6 +42,7 @@ function makeMockFetcher(routes: Record<string, Partial<FetchResponse>>): {
         notModified: match.notModified ?? false,
         tierUsed: match.tierUsed ?? "http",
         capturedJsonResponses: match.capturedJsonResponses,
+        responseHeaders: match.responseHeaders,
       };
     },
   };
@@ -538,9 +539,80 @@ describe("Composable site and page probes", () => {
       platform: "woocommerce",
       fetcher: wooNullFetcher,
     });
+    expect(wooRes.sampleCount).toBe(1);
     expect(wooRes.sampleProductUrls).toEqual(["https://shop.example.org/product/synth-1/"]);
     expect(wooRes.sampleWooCommerceProducts).toHaveLength(1);
     expect(wooRes.sampleWooCommerceProducts?.[0]?.slug).toBe("synth-1");
+
+    // probePageData must NOT escalate permanent Shopify /password lockouts
+    const { fetcher: passwordLockoutStatic } = makeMockFetcher({
+      "https://locked.myshopify.com/products/lp": {
+        status: 200,
+        finalUrl: "https://locked.myshopify.com/password",
+        body: '<form action="/password"><input type="hidden" name="form_type" value="storefront_password" /></form>',
+      },
+    });
+    const browserSpy = vi.fn();
+    const lockedResult = await probePageData("https://locked.myshopify.com/products/lp", {
+      staticFetcher: passwordLockoutStatic,
+      browserFetcher: { fetch: browserSpy },
+    });
+    expect(lockedResult.strategy).toBe("none");
+    expect(lockedResult.requiresBrowser).toBe(false);
+    expect(browserSpy).not.toHaveBeenCalled();
+
+    // probePageData escalates AWS WAF HTTP 202 challenge to browserFetcher
+    const { fetcher: awsWafStatic } = makeMockFetcher({
+      "https://aws.example.org/products/lp": {
+        status: 202,
+        body: "",
+        responseHeaders: { "x-amzn-waf-action": "challenge" },
+      },
+    });
+    const { fetcher: awsWafBrowser } = makeMockFetcher({
+      "https://aws.example.org/products/lp": {
+        status: 200,
+        tierUsed: "zyte_browser",
+        body: `<html><head><script type="application/ld+json">{"@type":"Product","name":"AWS Synth"}</script></head><body><h1>AWS Synth</h1><p>${"Warm analog sound. ".repeat(20)}</p></body></html>`,
+      },
+    });
+    const awsRes = await probePageData("https://aws.example.org/products/lp", {
+      staticFetcher: awsWafStatic,
+      browserFetcher: awsWafBrowser,
+    });
+    expect(awsRes.requiresBrowser).toBe(true);
+    expect(awsRes.strategy).toBe("browser_dom");
+
+    // probePageData does NOT escalate Anubis PoW gates or Queue-it waiting rooms
+    const { fetcher: anubisStatic } = makeMockFetcher({
+      "https://indie.example.org/post": {
+        status: 200,
+        body: '<div id="anubis_challenge"></div>',
+      },
+    });
+    const nonEscSpy = vi.fn();
+    const anubisRes = await probePageData("https://indie.example.org/post", {
+      staticFetcher: anubisStatic,
+      browserFetcher: { fetch: nonEscSpy },
+    });
+    expect(anubisRes.strategy).toBe("none");
+    expect(anubisRes.requiresBrowser).toBe(false);
+    expect(nonEscSpy).not.toHaveBeenCalled();
+
+    const { fetcher: queueItStatic } = makeMockFetcher({
+      "https://drop.example.org/item": {
+        status: 200,
+        finalUrl: "https://drop.queue-it.net/?c=drop",
+        body: "<html><body>Waiting room</body></html>",
+      },
+    });
+    const queueItRes = await probePageData("https://drop.example.org/item", {
+      staticFetcher: queueItStatic,
+      browserFetcher: { fetch: nonEscSpy },
+    });
+    expect(queueItRes.strategy).toBe("none");
+    expect(queueItRes.requiresBrowser).toBe(false);
+    expect(nonEscSpy).not.toHaveBeenCalled();
   });
 
   it("fingerprints Shopware, Magento, BigCommerce, and Wix and probes expanded COMMON_SITEMAP_PATHS by default", async () => {
@@ -565,6 +637,11 @@ describe("Composable site and page probes", () => {
         '<html><head><script src="/static/frontend/Vendor/theme/en_US/requirejs/require.js"></script></head></html>'
       )
     ).toBe("magento");
+    expect(
+      detectPlatformFromHtml(
+        '<html><head><script src="/static/frontend/app.js"></script></head></html>'
+      )
+    ).toBe("unknown");
 
     expect(detectPlatformFromHtml("", "https://synthshop.mybigcommerce.com/")).toBe("bigcommerce");
     expect(

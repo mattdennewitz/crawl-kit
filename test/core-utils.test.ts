@@ -78,6 +78,21 @@ describe("url.ts utilities", () => {
     expect(isSameRegistrableDomain("https://m.shop.com.au/a", "https://shop.com.au/")).toBe(true);
     expect(isSameRegistrableDomain("https://other.com.au/a", "https://shop.com.au/")).toBe(false);
     expect(isSameRegistrableDomain("https://sub.brand.co.jp/a", "https://brand.co.jp/")).toBe(true);
+    expect(
+      isSameRegistrableDomain("https://shop-b.myshopify.com/p/1", "https://shop-a.myshopify.com/")
+    ).toBe(false);
+    expect(
+      isSameRegistrableDomain(
+        "https://eu.shop-a.myshopify.com/p/1",
+        "https://shop-a.myshopify.com/"
+      )
+    ).toBe(true);
+    expect(
+      isSameRegistrableDomain("https://label-a.bandcamp.com/", "https://label-b.bandcamp.com/")
+    ).toBe(false);
+    expect(
+      isSameRegistrableDomain("https://pub-a.substack.com/", "https://pub-b.substack.com/")
+    ).toBe(false);
     expect(isSameRegistrableDomain("http://1.2.3.4/a", "http://5.6.3.4/b")).toBe(false);
     expect(isSameRegistrableDomain("http://1.2.3.4/a", "http://1.2.3.4/b")).toBe(true);
     expect(isSameRegistrableDomain("javascript:alert(1)", "https://example.com/")).toBe(false);
@@ -91,6 +106,10 @@ describe("url.ts utilities", () => {
 
     // Non-product child sitemap triage
     expect(isNonProductChildSitemapUrl("https://shop.example.org/post-sitemap.xml")).toBe(true);
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/post-sitemap-1.xml")).toBe(true);
+    expect(isNonProductChildSitemapUrl("https://shop.example.org/category_sitemap_2.xml")).toBe(
+      true
+    );
     expect(isNonProductChildSitemapUrl("https://shop.example.org/product_cat-sitemap.xml")).toBe(
       true
     );
@@ -223,6 +242,10 @@ describe("site-identity.ts utilities", () => {
 
     const buttondown = extractSiteIdentity("https://newsletter.buttondown.com/");
     expect(buttondown?.isMultiTenant).toBe(true);
+
+    expect(extractSiteIdentity("https://shop.mybigcommerce.com/")?.isMultiTenant).toBe(true);
+    expect(extractSiteIdentity("https://artist.wixsite.com/store")?.isMultiTenant).toBe(true);
+    expect(extractSiteIdentity("https://studio.squarespace.com/")?.isMultiTenant).toBe(true);
 
     const mediumProfile = extractSiteIdentity("https://medium.com/ElectronicMusic/post-1");
     expect(mediumProfile?.siteKey).toBe("medium.com/electronicmusic");

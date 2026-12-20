@@ -1,4 +1,5 @@
 import { decodeHtmlText } from "./entities.js";
+import { resolveAbsoluteHttpUrl } from "./url.js";
 
 export interface WooCommerceVariationAttribute {
   name: string;
@@ -79,13 +80,14 @@ function readOptionalDecodedText(val: unknown): string | null {
   return null;
 }
 
-function normalizeImageUrl(raw: unknown): string | null {
+function normalizeImageUrl(raw: unknown, origin: string): string | null {
   const rawSrc =
     typeof raw === "string" ? raw : isRecord(raw) && typeof raw.src === "string" ? raw.src : null;
   if (!rawSrc) return null;
   const trimmed = rawSrc.trim();
   if (!trimmed) return null;
-  return trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+  const candidate = trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
+  return resolveAbsoluteHttpUrl(candidate, origin);
 }
 
 function parseMinorUnitInteger(raw: unknown): number | null {
@@ -213,12 +215,15 @@ export function parseWooCommerceProductsJson(
 
     const prices = isRecord(raw.prices) ? raw.prices : null;
     const rawMinorUnit = prices?.currency_minor_unit;
-    const currencyMinorUnit =
-      typeof rawMinorUnit === "number" &&
-      Number.isInteger(rawMinorUnit) &&
-      rawMinorUnit >= 0 &&
-      rawMinorUnit <= 6
+    const parsedMinorUnit =
+      typeof rawMinorUnit === "number"
         ? rawMinorUnit
+        : typeof rawMinorUnit === "string" && /^\d+$/.test(rawMinorUnit.trim())
+          ? Number.parseInt(rawMinorUnit.trim(), 10)
+          : Number.NaN;
+    const currencyMinorUnit =
+      Number.isInteger(parsedMinorUnit) && parsedMinorUnit >= 0 && parsedMinorUnit <= 6
+        ? parsedMinorUnit
         : 2;
 
     const priceMinorUnits = parseMinorUnitInteger(prices?.price);
@@ -233,7 +238,9 @@ export function parseWooCommerceProductsJson(
     const currencyCode = rawCurrency ? rawCurrency.toUpperCase() : null;
 
     const images = Array.isArray(raw.images)
-      ? raw.images.map((img) => normalizeImageUrl(img)).filter((src): src is string => Boolean(src))
+      ? raw.images
+          .map((img) => normalizeImageUrl(img, origin))
+          .filter((src): src is string => Boolean(src))
       : [];
 
     results.push({

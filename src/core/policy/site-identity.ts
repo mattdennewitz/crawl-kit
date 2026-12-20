@@ -9,7 +9,10 @@ export const DEFAULT_MULTI_TENANT_SUBDOMAINS = [
   ".buttondown.com",
   ".micro.blog",
   ".myshopify.com",
+  ".mybigcommerce.com",
   ".bigcartel.com",
+  ".wixsite.com",
+  ".squarespace.com",
   ".bandcamp.com",
 ] as const;
 

@@ -45,6 +45,11 @@ export const ECOMMERCE_TRACKING_PARAMS = [
   "country",
 ] as const;
 
+const DEFAULT_TRACKING_PARAMS_SET = new Set(DEFAULT_TRACKING_PARAMS.map((p) => p.toLowerCase()));
+const ECOMMERCE_TRACKING_PARAMS_SET = new Set(
+  ECOMMERCE_TRACKING_PARAMS.map((p) => p.toLowerCase())
+);
+
 export interface CanonicalizeUrlOptions {
   baseUrl?: string;
   upgradeHttp?: boolean;
@@ -71,8 +76,13 @@ export function canonicalizeUrl(rawUrl: string, options: CanonicalizeUrlOptions 
   }
   u.hash = "";
 
-  const trackingParams = options.trackingParams ?? DEFAULT_TRACKING_PARAMS;
-  const trackingLower = new Set(trackingParams.map((p) => p.toLowerCase()));
+  const trackingParams = options.trackingParams;
+  const trackingLower =
+    trackingParams === undefined || trackingParams === DEFAULT_TRACKING_PARAMS
+      ? DEFAULT_TRACKING_PARAMS_SET
+      : trackingParams === ECOMMERCE_TRACKING_PARAMS
+        ? ECOMMERCE_TRACKING_PARAMS_SET
+        : new Set(trackingParams.map((p) => p.toLowerCase()));
   for (const key of Array.from(u.searchParams.keys())) {
     if (trackingLower.has(key.toLowerCase())) {
       u.searchParams.delete(key);
@@ -184,6 +194,29 @@ const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
   "co.th",
 ]);
 
+const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
+  "myshopify.com",
+  "mybigcommerce.com",
+  "bigcartel.com",
+  "wixsite.com",
+  "squarespace.com",
+  "bandcamp.com",
+  "substack.com",
+  "beehiiv.com",
+  "buttondown.email",
+  "buttondown.com",
+  "wordpress.com",
+  "blogspot.com",
+  "tumblr.com",
+  "ghost.io",
+  "micro.blog",
+  "github.io",
+  "netlify.app",
+  "pages.dev",
+  "vercel.app",
+  "workers.dev",
+]);
+
 const IPV4_LITERAL_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
 function isIpLiteral(hostname: string): boolean {
@@ -196,7 +229,10 @@ function extractRegistrableDomain(hostname: string): string {
   const parts = normalized.split(".").filter(Boolean);
   if (parts.length <= 2) return parts.join(".");
   const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
-  if (TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo) && parts.length >= 3) {
+  if (
+    (TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo) || MULTI_TENANT_PUBLIC_SUFFIXES.has(lastTwo)) &&
+    parts.length >= 3
+  ) {
     return `${parts[parts.length - 3]}.${lastTwo}`;
   }
   return lastTwo;
@@ -204,7 +240,8 @@ function extractRegistrableDomain(hostname: string): string {
 
 /**
  * Returns true when both URLs use `http:`/`https:` and share the same registrable domain
- * (accounting for common two-label public suffixes such as `.co.uk`, `.com.au`, and `.co.jp`).
+ * (accounting for common two-label public suffixes such as `.co.uk`, `.com.au`, and `.co.jp`,
+ * as well as multi-tenant hosting suffixes such as `.myshopify.com` and `.bandcamp.com`).
  */
 export function isSameRegistrableDomain(candidateUrl: string, originUrl: string): boolean {
   try {
@@ -255,7 +292,7 @@ export function isNonHtmlAssetUrl(url: string): boolean {
 }
 
 const NON_PRODUCT_CHILD_SITEMAP_RE =
-  /(?:^|\/)(?:attachment|post|page|category|product_cat|product_tag|author|brand|yith_product_brand|news|video|blog)[_-]?sitemap\d*\.xml(?:\.gz)?(?:[?#]|$)|(?:^|\/)sitemap[_-](?:blogs?|pages?|collections?|categories|posts?|authors?)(?:[_-]\d+)?\.xml(?:\.gz)?(?:[?#]|$)|(?:^|\/)wp-sitemap-(?:posts-(?:post|page|attachment)|taxonomies-[^/]+|users)-\d+\.xml(?:\.gz)?(?:[?#]|$)|[?&]type=(?:categories|pages|brands|blogs?|news)\b/i;
+  /(?:^|\/)(?:attachment|post|page|category|product_cat|product_tag|author|brand|yith_product_brand|news|video|blog)[_-]?sitemap(?:[_-]?\d+)?\.xml(?:\.gz)?(?:[?#]|$)|(?:^|\/)sitemap[_-](?:blogs?|pages?|collections?|categories|posts?|authors?)(?:[_-]\d+)?\.xml(?:\.gz)?(?:[?#]|$)|(?:^|\/)wp-sitemap-(?:posts-(?:post|page|attachment)|taxonomies-[^/]+|users)-\d+\.xml(?:\.gz)?(?:[?#]|$)|[?&]type=(?:categories|pages|brands|blogs?|news)\b/i;
 
 /**
  * Returns true when a child sitemap URL lists only attachments, blog posts,

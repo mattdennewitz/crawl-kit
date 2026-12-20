@@ -1,3 +1,6 @@
+import { decodeResponseBytes } from "./charset.js";
+import { extractCapturedResponseHeaders } from "./waf.js";
+
 const MAX_DEFAULT_BYTES = 2 * 1024 * 1024; // 2 MiB
 const DEFAULT_TIMEOUT_MS = 15_000;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -158,6 +161,7 @@ export interface FetchTextResult {
   contentType: string;
   body: string;
   notModified: boolean;
+  responseHeaders?: Record<string, string>;
 }
 
 const SENSITIVE_REDIRECT_HEADERS = ["authorization", "cookie"];
@@ -208,6 +212,16 @@ export async function readStreamCapped(
     }
   }
 
+  const singleChunk = chunks.length === 1 ? chunks[0] : undefined;
+  if (
+    singleChunk &&
+    singleChunk.byteOffset === 0 &&
+    singleChunk.byteLength === singleChunk.buffer.byteLength &&
+    singleChunk.buffer instanceof ArrayBuffer
+  ) {
+    return singleChunk as Uint8Array<ArrayBuffer>;
+  }
+
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -240,7 +254,8 @@ export async function fetchTextCapped(
     throw new Error(`Invalid maxRedirects: ${maxRedirects}`);
   }
 
-  let currentUrl = assertSafeUrl(rawUrl).toString();
+  let currentParsed = assertSafeUrl(rawUrl);
+  let currentUrl = currentParsed.toString();
   let redirects = 0;
   const deadlineMs = Date.now() + timeoutMs;
 
@@ -297,12 +312,14 @@ export async function fetchTextCapped(
         } catch {
           throw new Error(`Invalid URL: redirect target "${location}"`);
         }
-        const nextUrl = assertSafeUrl(resolvedLocation).toString();
-        if (new URL(nextUrl).origin !== new URL(currentUrl).origin) {
+        const nextParsed = assertSafeUrl(resolvedLocation);
+        const nextUrl = nextParsed.toString();
+        if (nextParsed.origin !== currentParsed.origin) {
           for (const headerName of SENSITIVE_REDIRECT_HEADERS) {
             headerMap.delete(headerName);
           }
         }
+        currentParsed = nextParsed;
         currentUrl = nextUrl;
         continue;
       }
@@ -310,6 +327,7 @@ export async function fetchTextCapped(
       const etag = res.headers.get("etag");
       const lastModified = res.headers.get("last-modified");
       const contentType = res.headers.get("content-type") ?? "";
+      const responseHeaders = extractCapturedResponseHeaders(res.headers);
 
       if (res.status === 304) {
         await res.body?.cancel().catch(() => {});
@@ -321,6 +339,7 @@ export async function fetchTextCapped(
           contentType,
           body: "",
           notModified: true,
+          ...(responseHeaders ? { responseHeaders } : {}),
         };
       }
 
@@ -341,6 +360,7 @@ export async function fetchTextCapped(
           contentType,
           body: "",
           notModified: false,
+          ...(responseHeaders ? { responseHeaders } : {}),
         };
       }
 
@@ -348,7 +368,7 @@ export async function fetchTextCapped(
       const isGzip =
         (options.decompressGzip ||
           contentType.toLowerCase().includes("gzip") ||
-          new URL(currentUrl).pathname.toLowerCase().endsWith(".gz")) &&
+          currentParsed.pathname.toLowerCase().endsWith(".gz")) &&
         combined.byteLength >= 2 &&
         combined[0] === 0x1f &&
         combined[1] === 0x8b;
@@ -362,7 +382,7 @@ export async function fetchTextCapped(
           )
         : combined;
 
-      const body = new TextDecoder("utf-8").decode(decodedBytes);
+      const body = decodeResponseBytes(decodedBytes, contentType);
       return {
         status: res.status,
         finalUrl: currentUrl,
@@ -371,6 +391,7 @@ export async function fetchTextCapped(
         contentType,
         body,
         notModified: false,
+        ...(responseHeaders ? { responseHeaders } : {}),
       };
     } finally {
       clearTimeout(timer);

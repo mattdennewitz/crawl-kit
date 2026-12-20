@@ -25,6 +25,7 @@ export function sanitizeHttpValidatorHeader(
   maxLength = MAX_ETAG_HEADER_LENGTH
 ): string | null {
   if (typeof value !== "string") return null;
+  if (!Number.isFinite(maxLength) || maxLength <= 0) return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed.length > maxLength) return null;
   if (INVALID_HEADER_CHARS_RE.test(trimmed)) return null;
@@ -131,9 +132,12 @@ function normalizeResourceUrlForValidator(rawUrl: string): string | null {
         ? ""
         : parsed.port;
     const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
-    const sortedParams = Array.from(parsed.searchParams.entries()).sort(([ak, av], [bk, bv]) =>
-      ak === bk ? av.localeCompare(bv) : ak.localeCompare(bk)
-    );
+    const sortedParams = Array.from(parsed.searchParams.entries()).sort(([ak, av], [bk, bv]) => {
+      if (ak === bk) {
+        return av < bv ? -1 : av > bv ? 1 : 0;
+      }
+      return ak < bk ? -1 : 1;
+    });
     const search = new URLSearchParams(sortedParams).toString();
     return `${host}${port ? `:${port}` : ""}${pathname}${search ? `?${search}` : ""}`;
   } catch {

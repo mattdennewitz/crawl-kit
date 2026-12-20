@@ -90,7 +90,7 @@ export async function probeStoreApis(params: ProbeStoreApisParams): Promise<Stor
             return {
               apiType: "woocommerce_store_api",
               endpointUrl: `${finalOrigin}/wp-json/wc/store/v1/products`,
-              sampleCount: parsed.length,
+              sampleCount: safeProducts.length,
               sampleProductUrls: sampleWoo.map((p) => p.url),
               sampleWooCommerceProducts: sampleWoo,
             };

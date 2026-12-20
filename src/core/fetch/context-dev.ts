@@ -1,6 +1,8 @@
 import { extractJsonLdNodes } from "../parse/jsonld.js";
+import { ContextDevApiError } from "../search/context-dev.js";
 import type { FetchRequest, FetchResponse, Fetcher } from "./fetcher.js";
-import { assertSafeUrl } from "./ssrf.js";
+import { assertSafeUrl, readStreamCapped } from "./ssrf.js";
+import { extractCapturedResponseHeaders } from "./waf.js";
 
 export type ContextDevCompareBy = "content" | "etag";
 
@@ -41,10 +43,15 @@ export interface ContextDevScrapeRequest extends FetchRequest {
   includeMarkdown?: boolean;
 }
 
+export interface ContextDevFetcher extends Fetcher {
+  fetch(request: ContextDevScrapeRequest): Promise<ContextDevScrapeFetchResponse>;
+}
+
 export interface ContextDevFetcherConfig {
   apiKey: string;
   endpoint?: string;
   timeoutMs?: number;
+  maxBytes?: number;
   defaultCountry?: string;
   defaultMainContentOnly?: boolean;
   defaultIncludeMarkdown?: boolean;
@@ -72,13 +79,17 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function serializeJsonLd(data: Record<string, unknown> | readonly unknown[]): string {
-  return JSON.stringify(data)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
+function serializeJsonLd(data: Record<string, unknown> | readonly unknown[]): string | null {
+  try {
+    return JSON.stringify(data)
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e")
+      .replace(/&/g, "\\u0026")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
+  } catch {
+    return null;
+  }
 }
 
 function camelToSnakeCase(key: string): string {
@@ -100,14 +111,44 @@ function allStringValues(val: unknown): string[] {
 }
 
 const HYDRATED_META_PREFIXES = ["og:", "product:", "article:", "music:", "book:", "twitter:"];
+const TEXT_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8");
 
 function isHydratableAdditionalMetaKey(lowerKey: string): boolean {
   return HYDRATED_META_PREFIXES.some((prefix) => lowerKey.startsWith(prefix));
 }
 
+const MAX_CANONICAL_DEPTH = 32;
+
+function canonicalizeForSignature(value: unknown, seen: WeakSet<object>, depth = 0): unknown {
+  if (value === null || typeof value !== "object") {
+    return value;
+  }
+  if (depth >= MAX_CANONICAL_DEPTH) {
+    return "[MaxDepth]";
+  }
+  if (seen.has(value)) {
+    return "[Circular]";
+  }
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => canonicalizeForSignature(item, seen, depth + 1));
+    }
+    const sorted: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record).sort()) {
+      sorted[key] = canonicalizeForSignature(record[key], seen, depth + 1);
+    }
+    return sorted;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function safeJsonSignature(value: unknown): string | null {
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(canonicalizeForSignature(value, new WeakSet()));
   } catch {
     return null;
   }
@@ -131,30 +172,39 @@ export function hydrateHtmlWithContextMetadata(
   }
 
   const headTags: string[] = [];
+  const emittedMetaKeys = new Set<string>();
+  const headCloseIdx = htmlBody.search(/<\/head>/i);
+  const headCheckSlice =
+    headCloseIdx !== -1 ? htmlBody.slice(0, headCloseIdx) : htmlBody.slice(0, 65_536);
 
-  if (typeof metadata.title === "string" && metadata.title.trim() && !/<title\b/i.test(htmlBody)) {
+  if (
+    typeof metadata.title === "string" &&
+    metadata.title.trim() &&
+    !/<title\b/i.test(headCheckSlice)
+  ) {
     headTags.push(`<title>${escapeHtml(metadata.title.trim())}</title>`);
   }
 
   if (
     typeof metadata.description === "string" &&
     metadata.description.trim() &&
-    !/name=["']description["']/i.test(htmlBody)
+    !/name=["']description["']/i.test(headCheckSlice)
   ) {
     headTags.push(
       `<meta name="description" content="${escapeHtml(metadata.description.trim())}" />`
     );
+    emittedMetaKeys.add("description");
   }
 
   if (
     typeof metadata.canonicalUrl === "string" &&
     metadata.canonicalUrl.trim() &&
-    !/rel=["'][^"']*\bcanonical\b/i.test(htmlBody)
+    !/rel=["'][^"']*\bcanonical\b/i.test(headCheckSlice)
   ) {
     headTags.push(`<link rel="canonical" href="${escapeHtml(metadata.canonicalUrl.trim())}" />`);
   }
 
-  if (Array.isArray(metadata.alternates) && !/hreflang=/i.test(htmlBody)) {
+  if (Array.isArray(metadata.alternates) && !/<link\b[^>]*\bhreflang=/i.test(headCheckSlice)) {
     for (const entry of metadata.alternates) {
       if (!isRecord(entry)) continue;
       const href = typeof entry.href === "string" ? entry.href.trim() : "";
@@ -169,10 +219,17 @@ export function hydrateHtmlWithContextMetadata(
 
   if (isRecord(metadata.openGraph)) {
     for (const [key, rawVal] of Object.entries(metadata.openGraph)) {
-      const propName = `og:${camelToSnakeCase(key)}`;
+      const strippedKey = key.trim().replace(/^og:/i, "");
+      if (!strippedKey) continue;
+      const propName = `og:${camelToSnakeCase(strippedKey)}`;
+      const lowerProp = propName.toLowerCase();
+      if (emittedMetaKeys.has(lowerProp)) continue;
       const keyPattern = new RegExp(`(?:property|name)=["']${escapeRegex(propName)}["']`, "i");
-      if (keyPattern.test(htmlBody)) continue;
-      for (const val of allStringValues(rawVal)) {
+      if (keyPattern.test(headCheckSlice)) continue;
+      const values = allStringValues(rawVal);
+      if (values.length === 0) continue;
+      emittedMetaKeys.add(lowerProp);
+      for (const val of values) {
         headTags.push(`<meta property="${escapeHtml(propName)}" content="${escapeHtml(val)}" />`);
       }
     }
@@ -183,10 +240,14 @@ export function hydrateHtmlWithContextMetadata(
       const trimmedKey = key.trim();
       const lowerKey = trimmedKey.toLowerCase();
       if (!isHydratableAdditionalMetaKey(lowerKey)) continue;
+      if (emittedMetaKeys.has(lowerKey)) continue;
       const keyPattern = new RegExp(`(?:property|name)=["']${escapeRegex(trimmedKey)}["']`, "i");
-      if (keyPattern.test(htmlBody)) continue;
+      if (keyPattern.test(headCheckSlice)) continue;
+      const values = allStringValues(rawVal);
+      if (values.length === 0) continue;
+      emittedMetaKeys.add(lowerKey);
       const attrName = lowerKey.startsWith("twitter:") ? "name" : "property";
-      for (const val of allStringValues(rawVal)) {
+      for (const val of values) {
         headTags.push(
           `<meta ${attrName}="${escapeHtml(trimmedKey)}" content="${escapeHtml(val)}" />`
         );
@@ -197,10 +258,11 @@ export function hydrateHtmlWithContextMetadata(
   if (
     typeof metadata.image === "string" &&
     metadata.image.trim() &&
-    !/property=["']og:image["']/i.test(htmlBody) &&
-    !headTags.some((tag) => /property=["']og:image["']/i.test(tag))
+    !/property=["']og:image["']/i.test(headCheckSlice) &&
+    !emittedMetaKeys.has("og:image")
   ) {
     headTags.push(`<meta property="og:image" content="${escapeHtml(metadata.image.trim())}" />`);
+    emittedMetaKeys.add("og:image");
   }
 
   if (Array.isArray(metadata.jsonLd) && metadata.jsonLd.length > 0) {
@@ -215,6 +277,24 @@ export function hydrateHtmlWithContextMetadata(
     for (const block of metadata.jsonLd) {
       if (!isRecord(block) && !Array.isArray(block)) continue;
       const serialized = serializeJsonLd(block);
+      if (serialized === null) continue;
+
+      if (Array.isArray(block)) {
+        const blockRecords = block.filter(isRecord);
+        if (blockRecords.length > 0) {
+          const sigs = blockRecords.map((item) => safeJsonSignature(item));
+          const allPresent = sigs.every((sig) => sig !== null && existingJsonLdSignatures.has(sig));
+          if (allPresent || htmlBody.includes(serialized)) {
+            continue;
+          }
+          for (const sig of sigs) {
+            if (sig) existingJsonLdSignatures.add(sig);
+          }
+          headTags.push(`<script type="application/ld+json">${serialized}</script>`);
+          continue;
+        }
+      }
+
       const rawJson = safeJsonSignature(block);
       if (
         htmlBody.includes(serialized) ||
@@ -232,8 +312,8 @@ export function hydrateHtmlWithContextMetadata(
   }
 
   const headBlock = headTags.join("\n");
-  if (/<\/head>/i.test(htmlBody)) {
-    return htmlBody.replace(/<\/head>/i, `${headBlock}\n</head>`);
+  if (headCloseIdx !== -1) {
+    return `${htmlBody.slice(0, headCloseIdx)}${headBlock}\n${htmlBody.slice(headCloseIdx)}`;
   }
   const htmlOpenMatch = htmlBody.match(/<html\b[^>]*>/i);
   if (htmlOpenMatch && htmlOpenMatch.index !== undefined) {
@@ -296,7 +376,8 @@ function parseContextChanges(raw: unknown): ContextDevChangeInfo | null {
 function emptyStatusResponse(
   status: number,
   finalUrl: string,
-  metadataRoot: Record<string, unknown>
+  metadataRoot: Record<string, unknown>,
+  responseHeaders?: Record<string, string>
 ): ContextDevScrapeFetchResponse {
   return {
     status,
@@ -310,6 +391,7 @@ function emptyStatusResponse(
     contextChanges: null,
     contextMetadata:
       Object.keys(metadataRoot).length > 0 ? (metadataRoot as ContextDevScrapeMetadata) : null,
+    ...(responseHeaders ? { responseHeaders } : {}),
   };
 }
 
@@ -318,7 +400,7 @@ function emptyStatusResponse(
  * with built-in change detection (`formats.changes: true`), line diffs (`changesParams.diff: true`),
  * main-content filtering, and `<head>` metadata hydration.
  */
-export function createContextDevFetcher(config: ContextDevFetcherConfig): Fetcher {
+export function createContextDevFetcher(config: ContextDevFetcherConfig): ContextDevFetcher {
   const endpoint = config.endpoint ?? "https://api.context.dev/v1/web/scrape";
   const fetchFn = config.fetchFn ?? fetch;
 
@@ -340,13 +422,13 @@ export function createContextDevFetcher(config: ContextDevFetcherConfig): Fetche
       if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
         throw new Error(`Invalid timeoutMs: ${timeoutMs}`);
       }
-      const maxBytes = request.maxBytes;
+      const maxBytes = request.maxBytes ?? config.maxBytes;
       if (maxBytes !== undefined && (!Number.isFinite(maxBytes) || maxBytes <= 0)) {
         throw new Error(`Invalid maxBytes: ${maxBytes}`);
       }
 
       const isXmlOrSitemap =
-        /\.(?:xml|xml\.gz)(?:\?|$)/i.test(safeUrl) ||
+        /\.(?:xml|xml\.gz)$/i.test(parsedUrl.pathname) ||
         /(?:^|\/)(?:xml)?sitemap(?:\.[^/?#]+)?$/i.test(parsedUrl.pathname);
       const includeHtml = request.includeHtml ?? true;
       const includeMarkdown =
@@ -416,16 +498,51 @@ export function createContextDevFetcher(config: ContextDevFetcherConfig): Fetche
 
         if (!res.ok) {
           const text = await res.text().catch(() => "");
-          throw new Error(`Context.dev scrape HTTP ${res.status}: ${text.slice(0, 300)}`);
+          throw new ContextDevApiError(
+            res.status,
+            `Context.dev scrape HTTP ${res.status}: ${text.slice(0, 300)}`
+          );
         }
 
-        const rawJson: unknown = await res.json();
+        let rawJson: unknown;
+        if (maxBytes !== undefined) {
+          const jsonEnvelopeCap = Math.max(maxBytes * 8 + 131_072, maxBytes + 131_072);
+          const contentLengthHeader = res.headers.get("content-length");
+          if (contentLengthHeader && Number(contentLengthHeader) > jsonEnvelopeCap) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(
+              `Response Content-Length (${contentLengthHeader}) exceeds cap (${jsonEnvelopeCap})`
+            );
+          }
+          if (res.body) {
+            const jsonBytes = await readStreamCapped(
+              res.body,
+              jsonEnvelopeCap,
+              controller.signal,
+              timeoutMs
+            );
+            rawJson = JSON.parse(UTF8_DECODER.decode(jsonBytes));
+          } else {
+            rawJson = await res.json();
+          }
+        } else {
+          rawJson = await res.json();
+        }
         if (!isRecord(rawJson)) {
           throw new Error("Context.dev scrape returned unexpected JSON payload");
         }
         const dataRoot = isRecord(rawJson.data) ? rawJson.data : rawJson;
         const formatsRoot = isRecord(dataRoot.formats) ? dataRoot.formats : dataRoot;
         const metadataRoot = isRecord(dataRoot.metadata) ? dataRoot.metadata : {};
+        const responseHeaders = isRecord(metadataRoot.headers)
+          ? extractCapturedResponseHeaders(
+              Object.fromEntries(
+                Object.entries(metadataRoot.headers).filter(
+                  (entry): entry is [string, string] => typeof entry[1] === "string"
+                )
+              )
+            )
+          : undefined;
 
         const htmlBody = extractStringFormat(formatsRoot.html);
         const markdownBody = extractStringFormat(formatsRoot.markdown);
@@ -470,12 +587,12 @@ export function createContextDevFetcher(config: ContextDevFetcherConfig): Fetche
             (htmlFailure?.errorCode === "WEBSITE_BLOCKED" ||
               markdownFailure?.errorCode === "WEBSITE_BLOCKED"));
 
-        if (explicitStatusCode === null) {
+        if (explicitStatusCode === null || explicitStatusCode < 400) {
           if (anyNotFound) {
-            return emptyStatusResponse(404, finalUrl, metadataRoot);
+            return emptyStatusResponse(404, finalUrl, metadataRoot, responseHeaders);
           }
           if (anyBlocked) {
-            return emptyStatusResponse(403, finalUrl, metadataRoot);
+            return emptyStatusResponse(403, finalUrl, metadataRoot, responseHeaders);
           }
           if (changesFailure) {
             throw new Error(
@@ -494,6 +611,7 @@ export function createContextDevFetcher(config: ContextDevFetcherConfig): Fetche
 
         const statusCode = explicitStatusCode ?? 200;
         const shouldHydrateHtml =
+          includeHtml &&
           !isXmlOrSitemap &&
           (Boolean(htmlBody) ||
             (Object.keys(metadataRoot).length > 0 && contextChanges?.status !== "unchanged"));
@@ -502,18 +620,25 @@ export function createContextDevFetcher(config: ContextDevFetcherConfig): Fetche
           : htmlBody;
         const body = hydratedHtmlBody || markdownBody;
 
-        if (maxBytes !== undefined && new TextEncoder().encode(body).byteLength > maxBytes) {
+        if (maxBytes !== undefined && TEXT_ENCODER.encode(body).byteLength > maxBytes) {
           throw new Error(`Response body exceeded ${maxBytes} bytes cap`);
         }
+
+        const contentType =
+          isXmlOrSitemap && body.trimStart().startsWith("<")
+            ? "application/xml; charset=utf-8"
+            : hydratedHtmlBody
+              ? "text/html; charset=utf-8"
+              : markdownBody
+                ? "text/markdown; charset=utf-8"
+                : "text/html; charset=utf-8";
 
         return {
           status: statusCode,
           finalUrl,
           etag: null,
           lastModified: null,
-          contentType: hydratedHtmlBody
-            ? "text/html; charset=utf-8"
-            : "text/markdown; charset=utf-8",
+          contentType,
           body,
           notModified: statusCode === 304,
           tierUsed: "context_dev",
@@ -523,6 +648,7 @@ export function createContextDevFetcher(config: ContextDevFetcherConfig): Fetche
             Object.keys(metadataRoot).length > 0
               ? (metadataRoot as ContextDevScrapeMetadata)
               : null,
+          ...(responseHeaders ? { responseHeaders } : {}),
         };
       } finally {
         clearTimeout(timer);
